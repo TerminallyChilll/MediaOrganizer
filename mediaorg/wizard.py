@@ -24,7 +24,7 @@ from .parse import (COMPANION_EXTS, VIDEO_EXTS, companion_tail,
                     custom_patterns_path, is_media_file, load_custom_patterns,
                     parse_name, pre_clean, save_custom_patterns)
 from .plan import (NamingScheme, Op, Plan, check_collisions,
-                   extract_season_episode, find_show_roots,
+                   find_show_roots, is_episode_name,
                    plan_loose_movies, plan_season_structure, sanitize,
                    SEASON_FOLDER_PATTERN)
 
@@ -647,7 +647,9 @@ def confirm_and_execute(plan: Plan, journal: Path, dry_run: bool = False,
         # that most needs one.
         if outcome in (GateOutcome.REVERTED, GateOutcome.NOTHING):
             return []
-    else:
+    elif result.done:
+        # Only when something changed: with nothing of this run to reverse,
+        # undo goes back to the one before it.
         undo = (f"python run.py --undo-run {result.run_id}" if result.run_id
                 else "python run.py --undo")
         print(f"Undo any time: menu option [9] or '{undo}' "
@@ -926,11 +928,7 @@ def _report_misfiled(movies_rows, tv_rows, patterns) -> None:
             vf = vf.strip()
             if not vf:
                 continue
-            # Not guessit's verdict alone: it takes the number in "Fahrenheit
-            # 451" for an episode, and "The Final Cut" for a finale.
-            if (extract_season_episode(vf)[0] is not None
-                    or parse_name(vf, kind_hint="episode",
-                                  custom_patterns=patterns).date is not None):
+            if is_episode_name(vf, patterns):
                 misfiled_tv.append(f"{row.get('Folder Name', '?')}/{vf}")
     for row in tv_rows:
         rel = str(row.get('Episode File') or '')
@@ -954,7 +952,7 @@ def _report_misfiled(movies_rows, tv_rows, patterns) -> None:
         if len(misfiled_movies) > 5:
             print(f"       ... and {len(misfiled_movies) - 5} more")
     if misfiled_tv or misfiled_movies:
-        print("       Renaming leaves these where they are. Move them to the "
+        print("       Renaming leaves these as they are. Move them to the "
               "right folder\n       and re-scan if you want them organized.")
 
 
@@ -1150,7 +1148,11 @@ def _catalog_matches(df_movies, df_tv, tv_path, patterns) -> catalog.LibraryFixe
             if folder:
                 year = excel._safe_int_year(
                     excel.get_val(row, 'Year Fixed', 'Year') or None)
-                movies.append((folder, excel._video_files(row), year))
+                files = excel._video_files(row)
+                if excel.is_tv_in_movies(folder, files, patterns):
+                    continue    # not renamed, so there is nothing to look up
+                files = [f for f in files if not is_episode_name(f, patterns)]
+                movies.append((folder, files, year))
     if df_tv is not None:
         for folder, episodes in df_tv.groupby('Show Folder'):
             folder = excel._clean(folder)
@@ -1355,6 +1357,14 @@ def run_rename(movies_path, tv_path, excel_path: Path, dry_run: bool = False,
 
     plan = excel.plan_renames(df_movies, movies_path, df_tv, tv_path,
                               scheme, llm_results, patterns)
+    gone = [item for item in plan.skipped
+            if item[1].startswith(excel.SOURCE_MISSING)]
+    if gone:
+        plan.skipped = [item for item in plan.skipped
+                        if not item[1].startswith(excel.SOURCE_MISSING)]
+        print(f"\n[i] Ignored {len(gone)} spreadsheet name(s) that are no "
+              f"longer on disk, usually from before an earlier rename. "
+              f"Example:\n    {gone[0][0].src}")
     rename_roots = [Path(p) for p in (movies_path, tv_path) if p]
     entries = confirm_and_execute(plan, _journal_path(), dry_run, "renames",
                                   roots=rename_roots, session=session,
@@ -2197,9 +2207,12 @@ def main() -> None:
                 _warn_stale_spreadsheet(xlsx)
         else:
             # run_rename already logged (log=not gate), so just say how to undo.
-            print("\nUndo this entire action:")
-            for cmd in _undo_commands(_journal_path(), session, None):
-                print(f"    {cmd}")
+            # A run that changed nothing must not offer it: with no run of its
+            # own to name, the command would reverse an earlier one.
+            if _session_ops(_journal_path(), session):
+                print("\nUndo this entire action:")
+                for cmd in _undo_commands(_journal_path(), session, None):
+                    print(f"    {cmd}")
 
 
 if __name__ == "__main__":

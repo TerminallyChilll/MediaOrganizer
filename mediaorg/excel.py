@@ -18,7 +18,10 @@ from .plan import (EPISODE_PATTERN, SEASON_FOLDER_PATTERN, NamingScheme, Op,
                    Plan, build_episode_file_name,
                    build_movie_file_name, build_movie_folder_name,
                    build_season_folder_name, build_tv_show_folder_name,
-                   check_collisions, extract_season_episode, norm, sanitize)
+                   check_collisions, extract_season_episode,
+                   is_episode_name, norm, sanitize)
+
+SOURCE_MISSING = "source missing"
 
 _MULTI_EP_PATTERN = re.compile(
     r'(?:[Ss]\d{1,4}[Ee]\d{1,3}(?:[-_.]?[Ee]\d{1,3})*|\d{1,2}[xX]\d{1,2})'
@@ -395,6 +398,19 @@ def _fixed_video_files(row, count: int) -> tuple[list[str], str | None]:
     return parts, None
 
 
+def is_tv_in_movies(folder: str, video_files: list[str],
+                    custom_patterns=()) -> bool:
+    """Is this Movies row really a TV episode, or a folder of them?
+
+    A movie name has nowhere to put an episode number, so renaming one threw
+    it away: "Lost.S01E02" and "Lost.S01E03" both became "Lost".
+    """
+    if is_episode_name(Path(folder).name, custom_patterns):
+        return True
+    return bool(video_files) and all(
+        is_episode_name(vf, custom_patterns) for vf in video_files)
+
+
 def _plan_movie_files(row, folder_path: Path, scheme: NamingScheme,
                       llm_results: dict, custom_patterns, ops: list[Op],
                       folder_parse: ParsedName | None = None,
@@ -418,6 +434,8 @@ def _plan_movie_files(row, folder_path: Path, scheme: NamingScheme,
             new_file = sanitize(stem)
             if not new_file.lower().endswith(ext.lower()):
                 new_file += ext
+        elif is_episode_name(vf, custom_patterns):
+            continue    # see is_tv_in_movies
         else:
             pf = parse_name(vf, kind_hint="movie", custom_patterns=custom_patterns)
             fix = _fix_for(llm_results, "movie",
@@ -516,6 +534,9 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
             folder_fixed = _clean(row.get('Folder Fixed'))
             # Spreadsheet overrides were previously taken verbatim, so a user
             # typing "Movie: Part 2" produced a destination with a raw colon.
+            if not folder_fixed and is_tv_in_movies(
+                    old_folder, _video_files(row), custom_patterns):
+                continue
             folder_size = (_clean_size(row.get('Size (GB)'))
                            if scheme.movie_folder_include_size else None)
             new_folder = sanitize(folder_fixed) if folder_fixed else \
@@ -659,7 +680,17 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
                         dest = tv_path / new_show
                     ops.append(Op("move", show_path, dest))
 
-    plan = check_collisions(ops)
+    # An appended spreadsheet still lists the names from before the last
+    # rename. Left in, such a row could claim the name a real file needs and
+    # get both skipped. Every op here starts from a path that exists now, so
+    # nothing planned is lost.
+    present = []
+    for op in ops:
+        if os.path.lexists(op.src):
+            present.append(op)
+        else:
+            pre_skipped.append((op, f"{SOURCE_MISSING}: {op.src}"))
+    plan = check_collisions(present)
     if pre_skipped:
         plan.skipped = pre_skipped + plan.skipped
     return plan

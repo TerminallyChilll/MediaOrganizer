@@ -155,6 +155,23 @@ def extract_season_episode(name: str) -> tuple[int | None, int | None]:
     return None, None
 
 
+# Worth asking guessit about: 2024.01.15, 15-01-2024 or 20240115.
+_MAYBE_DATE = re.compile(r'\d{1,4}[\W_]\d{1,2}[\W_]\d{1,4}|\d{6}')
+
+
+def is_episode_name(name: str, custom_patterns=()) -> bool:
+    """Does this name carry a season and episode number, or an air date?
+
+    Not guessit's verdict alone: it takes the number in "Fahrenheit 451" for
+    an episode, and "The Final Cut" for a finale.
+    """
+    if extract_season_episode(name)[0] is not None:
+        return True
+    return bool(_MAYBE_DATE.search(name)) and parse_name(
+        name, kind_hint="episode", custom_patterns=custom_patterns
+    ).date is not None
+
+
 def _season_of(name: str) -> int | None:
     """Season number a file or folder name declares, or None.
 

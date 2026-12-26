@@ -1776,3 +1776,60 @@ def test_numbers_and_final_cuts_are_not_reported_as_episodes(capsys):
     wizard._report_misfiled(
         [{"Folder Name": "f", "Video Files": "Show.S01E02.mkv"}], [], [])
     assert "Show.S01E02.mkv" in capsys.readouterr().out
+
+
+def _full_run(movies, xlsx, monkeypatch, *extra):
+    monkeypatch.setattr("sys.argv", [
+        "run.py", "--action", "full", "--movies", str(movies),
+        "--output", str(xlsx), "--yes", *extra])
+    wizard.main()
+
+
+def test_episodes_in_the_movies_folder_keep_their_names(tmp_path, monkeypatch, capsys):
+    movies = tmp_path / "movies"
+    kept = ["Lost.S01E02.720p/Lost.S01E02.720p.mkv",
+            "Lost.S01E03.720p/Lost.S01E03.720p.mkv",
+            "The.Daily.Show.2024.01.15/The.Daily.Show.2024.01.15.mkv"]
+    for rel in kept + ["Heat.1995.1080p/Heat.1995.1080p.mkv"]:
+        (movies / rel).parent.mkdir(parents=True)
+        (movies / rel).write_bytes(b"x")
+    _full_run(movies, tmp_path / "lib.xlsx", monkeypatch)
+    after = sorted(p.relative_to(movies).as_posix() for p in movies.rglob("*.mkv"))
+    assert after == sorted(kept + ["Heat (1995) [1080p]/Heat (1995) [1080p].mkv"])
+    assert "Undo this entire action" in capsys.readouterr().out
+
+
+def test_a_run_that_changes_nothing_does_not_offer_undo(tmp_path, monkeypatch, capsys):
+    movies = tmp_path / "movies"
+    (movies / "Heat.1995.1080p").mkdir(parents=True)
+    (movies / "Heat.1995.1080p/Heat.1995.1080p.mkv").write_bytes(b"x")
+    _full_run(movies, tmp_path / "lib.xlsx", monkeypatch)
+    capsys.readouterr()
+    _full_run(movies, tmp_path / "lib.xlsx", monkeypatch)
+    out = capsys.readouterr().out
+    assert "Nothing to do (renames)" in out
+    assert "undo" not in out.lower()
+    assert "SKIPPED" not in out and "no longer on disk" in " ".join(out.split())
+
+
+def test_an_old_spreadsheet_row_does_not_block_a_real_rename(tmp_path, monkeypatch):
+    movies = tmp_path / "movies"
+    xlsx = tmp_path / "lib.xlsx"
+    old, new = movies / "Heat.1995.1080p.OLD", movies / "Heat.1995.1080p.NEW"
+    old.mkdir(parents=True)
+    (old / "Heat.1995.1080p.mkv").write_bytes(b"x")
+    wizard.run_scan(str(movies), None, xlsx, assume_yes=True)
+    old.rename(new)
+    _full_run(movies, xlsx, monkeypatch)
+    assert (movies / "Heat (1995) [1080p]/Heat (1995) [1080p].mkv").exists()
+
+
+def test_a_typed_name_still_renames_an_episode_in_movies(tmp_path):
+    import pandas as pd
+    (tmp_path / "Lost.S01E02").mkdir()
+    (tmp_path / "Lost.S01E02/Lost.S01E02.mkv").write_bytes(b"x")
+    df = pd.DataFrame([{"Folder Name": "Lost.S01E02",
+                        "Video Files": "Lost.S01E02.mkv",
+                        "Folder Fixed": "Lost pilot"}])
+    plan = wizard.excel.plan_renames(df, tmp_path, None, None, wizard.NamingScheme())
+    assert [op.dst.name for op in plan.ops] == ["Lost pilot"]

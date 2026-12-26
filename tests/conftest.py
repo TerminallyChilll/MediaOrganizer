@@ -32,6 +32,12 @@ def _no_update_check(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_journal(monkeypatch, tmp_path):
+    """Keep test runs out of the user's real undo history."""
+    monkeypatch.setenv("MEDIAORG_JOURNAL", str(tmp_path / ".test_journal.jsonl"))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_catalog(monkeypatch, tmp_path):
     """Isolate tests from any .media_catalog.db present in the repo root."""
     monkeypatch.setenv("MEDIAORG_CATALOG", str(tmp_path / ".media_catalog.db"))
