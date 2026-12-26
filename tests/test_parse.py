@@ -208,3 +208,44 @@ def test_hyphenated_episode_titles_are_not_truncated():
     ]:
         p = parse_name(fname, kind_hint="episode")
         assert p.episode_title == ep_title
+
+
+# --- Whole titles ------------------------------------------------------------
+
+@pytest.mark.parametrize("name,title", [
+    ("The Lord of the Rings - The Two Towers (2002).mkv",
+     "The Lord of the Rings - The Two Towers"),
+    ("Mission Impossible - Fallout (2018) [1080p].mkv",
+     "Mission Impossible - Fallout"),
+    ("Star Wars - Episode IV - A New Hope (1977).mkv",
+     "Star Wars - Episode IV - A New Hope"),
+    ("Dune Part Two (2024).mkv", "Dune Part Two"),
+    ("Harry.Potter.and.the.Deathly.Hallows.Part.1.2010.1080p.mkv",
+     "Harry Potter and the Deathly Hallows Part 1"),
+])
+def test_subtitles_and_part_numbers_stay_in_the_title(name, title):
+    """guessit files these separately, and they used to be thrown away: all
+    three Lord of the Rings films came out as "The Lord of the Rings"."""
+    p = parse_name(name, kind_hint="movie")
+    assert p.title == title and p.part is None
+
+
+@pytest.mark.parametrize("folder,title", [
+    ("The 100", "The 100"), ("30 Rock", "30 Rock"), ("9-1-1", "9-1-1"),
+    ("24", "24"), ("Room 104", "Room 104"), ("Babylon 5", "Babylon 5"),
+    ("Law & Order - Special Victims Unit", "Law & Order - Special Victims Unit"),
+    ("Breaking Bad S01-S05 Complete 1080p", "Breaking Bad"),
+    ("Friends Season 1 to 10", "Friends"),
+])
+def test_numbers_in_a_show_folder_belong_to_the_title(folder, title):
+    p = parse_name(folder, kind_hint="show")
+    assert p.title == title and p.kind == "episode"
+
+
+def test_changing_a_result_does_not_affect_the_next_parse():
+    """guessit's answers are cached, so nothing handed out may be shared."""
+    first = parse_name("Show.S01E01E02.mkv", kind_hint="episode")
+    first.title = "changed"
+    first.episodes.append(99)
+    again = parse_name("Show.S01E01E02.mkv", kind_hint="episode")
+    assert again.title == "Show" and again.episodes == [1, 2]

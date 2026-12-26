@@ -216,12 +216,12 @@ def check_catalog() -> tuple[str, str]:
     """Validate the optional offline SQLite catalog if present on disk."""
     import sqlite3
     try:
-        from .catalog import catalog_path
+        from .catalog import SCHEMA_VERSION, catalog_path
     except ImportError as exc:
         return _err(f"catalog module unavailable: {exc}")
     cp = catalog_path()
     if not cp.exists():
-        return _ok(f"Not downloaded (optional — build with: python run.py --update-catalog)")
+        return _ok("Not downloaded (optional — build with: python run.py --update-catalog)")
     try:
         uri = f"{cp.resolve().as_uri()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
@@ -229,6 +229,10 @@ def check_catalog() -> tuple[str, str]:
             res = conn.execute("PRAGMA quick_check").fetchone()
             if not res or res[0] != "ok":
                 return _err(f"{cp} failed integrity check: {res}")
+            if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                return _warn(f"{cp} was made by another version and is not "
+                             f"being used (rebuild with: python run.py "
+                             f"--update-catalog)")
             count = conn.execute("SELECT COUNT(*) FROM titles").fetchone()[0]
         finally:
             conn.close()

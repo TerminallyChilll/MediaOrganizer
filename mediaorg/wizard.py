@@ -24,7 +24,8 @@ from .parse import (COMPANION_EXTS, VIDEO_EXTS, companion_tail,
                     custom_patterns_path, is_media_file, load_custom_patterns,
                     parse_name, pre_clean, save_custom_patterns)
 from .plan import (NamingScheme, Op, Plan, check_collisions, find_show_roots,
-                   plan_loose_movies, plan_season_structure, sanitize)
+                   plan_loose_movies, plan_season_structure, sanitize,
+                   SEASON_FOLDER_PATTERN)
 
 CONFIG_FILE = ".media_renamer_config.json"
 #: Seconds a launch will ever spend waiting for the update check.
@@ -1129,43 +1130,101 @@ def _all_candidate_names(df_movies, df_tv) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def _llm_candidates(df_movies, df_tv, patterns, *,
-                    use_catalog: bool = True) -> list[str]:
+def _llm_candidates(df_movies, df_tv, patterns) -> list[str]:
     """Names guessit couldn't confidently parse (source == 'raw')."""
     return [n for n in _all_candidate_names(df_movies, df_tv)
-            if parse_name(n, custom_patterns=patterns,
-                          use_catalog=use_catalog).source == "raw"]
+            if parse_name(n, custom_patterns=patterns).source == "raw"]
 
 
-def _ask_llm_results(df_movies, df_tv, patterns) -> dict:
+def _catalog_matches(df_movies, df_tv, tv_path, patterns) -> catalog.LibraryFixes:
+    """Look the scanned library up in the offline catalog."""
+    movies, shows = [], []
+    if df_movies is not None:
+        for _, row in df_movies.iterrows():
+            folder = excel._clean(row.get('Folder Name'))
+            if folder:
+                year = excel._safe_int_year(
+                    excel.get_val(row, 'Year Fixed', 'Year') or None)
+                movies.append((folder, excel._video_files(row), year))
+    if df_tv is not None:
+        for folder, episodes in df_tv.groupby('Show Folder'):
+            folder = excel._clean(folder)
+            if not folder:
+                continue
+            if folder == '.':
+                if tv_path:
+                    shows.append((folder, Path(tv_path).name, []))
+                continue
+            name = Path(folder).name
+            # Scanned from inside one show, the "shows" are its seasons and
+            # the title can only come from the episodes themselves.
+            own_titles = ([Path(f).name for f in
+                           map(excel._clean, episodes['Episode File']) if f]
+                          if SEASON_FOLDER_PATTERN.match(name.strip()) else [])
+            shows.append((folder, name, own_titles))
+    return catalog.match_library(movies, shows, custom_patterns=patterns)
+
+
+def _catalog_results(df_movies, df_tv, tv_path, patterns, *,
+                     interactive: bool) -> dict:
+    """Title fixes from the catalog, asking about probable misspellings.
+
+    Unattended runs only list the misspellings: nobody is there to say that
+    "The Boy" really was meant to be "The Bay".
+    """
+    found = _catalog_matches(df_movies, df_tv, tv_path, patterns)
+    total = len(found.suggestions)
+    print(f"[OK] {len(found.fixes)} of {found.checked} name(s) found in the "
+          f"title catalog. The rest keep the name guessit worked out.")
+    if not total:
+        return found.fixes
+    print(f"\n{total} name(s) look misspelled:")
+    shown = total if interactive else min(total, 30)
+    for i, (_keys, name, match) in enumerate(found.suggestions[:shown], 1):
+        print(f"  {i:>3}. {name}\n       -> {match.title}")
+    if shown < total:
+        print(f"  ... and {total - shown} more")
+    if not interactive:
+        print("       Not changed. Run the rename from the menu to accept them.")
+        return found.fixes
+    while True:
+        answer = prompt_input("Fix which? 'a' for all, numbers like 1,3-5, "
+                              "or Enter for none: ").strip().lower()
+        if not answer:
+            return found.fixes
+        chosen = (range(total) if answer in ('a', 'all')
+                  else _parse_item_numbers(answer, total))
+        if chosen:
+            for index in chosen:
+                found.accept(index)
+            return found.fixes
+        print(f"[!] Please enter 'a', or numbers between 1 and {total}.")
+
+
+def _ask_llm_results(df_movies, df_tv, patterns, tv_path=None) -> dict:
+    # Someone who has downloaded the catalog wants it used.
+    installed = catalog.catalog_stats() is not None
+    default = '4' if installed else '1'
     print("\nRenaming engine:")
-    print("  [1] guessit (fast, offline - recommended)")
+    print("  [1] guessit only (fast, offline)")
     print("  [2] guessit + local LLM (Ollama) for unparseable names")
     print("  [3] guessit + cloud LLM (OpenAI / Gemini) for unparseable names")
-    print("  [4] guessit + offline catalog (local IMDb backup list)")
-    choice = prompt_input("Select (1-4) [1]: ", default='1')
+    print("  [4] guessit + title catalog (offline list of real movies and "
+          "shows - recommended)")
+    choice = prompt_input(f"Select (1-4) [{default}]: ", default=default)
     if choice not in ('2', '3', '4'):
         return {}
 
     if choice == '4':
-        if catalog.catalog_stats() is None:
-            if not ask_yes_no("Offline catalog is not downloaded yet. "
-                              "Download it now from IMDb?", default=True):
+        if not installed:
+            if not ask_yes_no("The title catalog is not on this computer yet. "
+                              "Download it from IMDb now? (one time, a few "
+                              "hundred MB)", default=True):
                 return {}
             if not run_update_catalog():
                 return {}
-        candidates = _llm_candidates(
-            df_movies, df_tv, patterns, use_catalog=False
-        )
-        if ask_yes_no(f"{len(candidates)} name(s) look hard to parse. Match ALL "
-                      f"names against the offline catalog instead of just those?",
-                      default=False):
-            candidates = _all_candidate_names(df_movies, df_tv)
-        if not candidates:
-            print("[OK] Nothing needs catalog cleaning.")
-            return {}
-        print(f"Matching {len(candidates)} name(s) against offline catalog...")
-        return catalog.clean_titles_with_catalog(candidates, custom_patterns=patterns)
+        return _catalog_results(df_movies, df_tv, tv_path, patterns,
+                                interactive=True)
 
     candidates = _llm_candidates(df_movies, df_tv, patterns)
     if ask_yes_no(f"{len(candidates)} name(s) look hard to parse. Clean ALL "
@@ -1279,7 +1338,15 @@ def run_rename(movies_path, tv_path, excel_path: Path, dry_run: bool = False,
     interactive = _stdin_is_interactive() and not dry_run and not assume_yes
     scheme = _ask_scheme(config) if interactive else \
         NamingScheme.from_dict(config.get('scheme', {}))
-    llm_results = _ask_llm_results(df_movies, df_tv, patterns) if interactive else {}
+    if interactive:
+        llm_results = _ask_llm_results(df_movies, df_tv, patterns, tv_path)
+    elif catalog.catalog_stats() is not None:
+        # So that a dry run shows what the real run would do, and a scheduled
+        # one names things the way the menu does.
+        llm_results = _catalog_results(df_movies, df_tv, tv_path, patterns,
+                                       interactive=False)
+    else:
+        llm_results = {}
 
     plan = excel.plan_renames(df_movies, movies_path, df_tv, tv_path,
                               scheme, llm_results, patterns)
@@ -1709,7 +1776,7 @@ def run_catalog_menu() -> None:
                   f"{stats['tv_count']:,} TV series ({stats['size_mb']} MB, "
                   f"built {built_str})")
         else:
-            print("Status: not downloaded yet")
+            print("Status: not downloaded yet, or made by an older version")
         print("\n  [u] Download / update catalog from IMDb")
         print("  [t] Test a filename against the catalog")
         print("  [q] Back to the menu")
@@ -1725,11 +1792,10 @@ def run_catalog_menu() -> None:
                 continue
             patterns = load_custom_patterns()
             parsed = parse_name(sample, custom_patterns=patterns)
-            match = catalog.lookup_title(
-                parsed.title,
-                parsed.year,
-                kind_hint="episode" if parsed.kind == "episode" else None,
-            )
+            hint = "episode" if parsed.kind == "episode" else "movie"
+            match = (catalog.lookup_title(parsed.title, parsed.year, kind_hint=hint)
+                     or catalog.suggest_title(parsed.title, parsed.year,
+                                              kind_hint=hint))
             print(f"   parsed title : {parsed.title} "
                   f"(year: {parsed.year or '-'}, source: {parsed.source})")
             if match:

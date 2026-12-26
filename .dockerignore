@@ -7,6 +7,7 @@ __pycache__
 .db
 .ipynb_checkpoints
 .media_llm_config.json
+.media_catalog.db*
 .media_renamer_config.json
 *.xlsx
 # *.txt  — removed: requirements.txt is needed for Docker build

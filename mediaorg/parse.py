@@ -5,6 +5,7 @@ original casing of the title substring (WALL-E, Se7en stay intact).
 """
 
 import datetime
+import functools
 import json
 import os
 import re
@@ -198,6 +199,99 @@ def _strip_video_ext(name: str) -> str:
     return _EXT_RE.sub('', name)
 
 
+@functools.lru_cache(maxsize=65536)
+def _guess(cleaned: str, kind_hint: str | None, with_group: bool):
+    """guessit, remembered.
+
+    One scan-and-rename asks about the same name four or five times (scan,
+    misfiled report, candidate list, plan), at several milliseconds each.
+    Callers must treat the result as read-only.
+    """
+    options = {'type': kind_hint} if kind_hint else {}
+    # Release group is never used by any name we build, and guessit's
+    # heuristic for it eats real titles: in "WALL-E.2008.1080p.mkv" it reads
+    # "WALL" as the group and leaves the title as "E". Turning the rule off
+    # costs nothing and fixes every hyphenated title in that shape.
+    if not with_group:
+        options['excludes'] = ['release_group']
+    return guessit(cleaned, options)
+
+
+_SEASON_WORD = re.compile(
+    r'(?<![A-Za-z0-9])(?:s\d{1,4}(?!\d)|(?:seasons?|series|saison|staffel)[\s._-]*\d)',
+    re.IGNORECASE)
+_DASH_GAP = re.compile(r'^[\s._]*[-\u2013\u2014][\s._]*$')
+
+
+def _guess_show_folder(cleaned: str):
+    """guessit for the name of a show's own folder.
+
+    Such a folder is never an episode, but guessit reads any trailing number
+    as one: "The 100" became "The", "30 Rock" became "Rock", and every file
+    in the show was renamed to match. Unless the name really does mention a
+    season, an "episode" found in it is part of the title.
+    """
+    g = _guess(cleaned, None, False)
+    if g.get('episode') is not None and not _SEASON_WORD.search(cleaned):
+        return _guess(cleaned, 'movie', False)
+    return g
+
+
+def _span(g, key):
+    """(start, end) of each match guessit made for `key`, in name order."""
+    matches = getattr(g, 'matches', None) or {}
+    return sorted((m.start, m.end) for m in (matches.get(key) or []))
+
+
+def _full_title(g, cleaned: str, title: str) -> tuple[str, bool]:
+    """Put back the parts of a title that guessit files under other keys.
+
+    "The Lord of the Rings - The Two Towers (2002)" is reported as title "The
+    Lord of the Rings" plus an "alternative_title", and "Dune Part Two (2024)"
+    as "Dune" plus part 2. Using `title` alone renamed the first to "The Lord
+    of the Rings (2002)", losing which film it is.
+
+    Returns (title, part_is_in_title). Only text that directly follows the
+    title and comes before the year or season is taken, so "Movie.1999.Part.2"
+    (disc two of a film) still reports a part.
+    """
+    spans = _span(g, 'title')
+    if not spans:
+        return title, False
+    end = spans[0][1]
+    stops = [start for key in ('year', 'season', 'episode', 'date')
+             for start, _ in _span(g, key) if start >= end]
+    stop = min(stops, default=None)
+
+    alternatives = g.get('alternative_title')
+    if isinstance(alternatives, str):
+        alternatives = [alternatives]
+    alt_spans = _span(g, 'alternative_title')
+    if alternatives and len(alternatives) == len(alt_spans):
+        for text, (start, alt_end) in zip(alternatives, alt_spans):
+            # The match itself may include the separator, so measure the gap
+            # from the end of the title to where the words begin.
+            first_word = re.search(r'\w', cleaned[start:alt_end])
+            words_at = start + (first_word.start() if first_word else 0)
+            # guessit's own span can also swallow the separator at its end.
+            tail = re.search(r'[^\w)\]!?\'"]*$', cleaned[:end])
+            if (not _DASH_GAP.match(cleaned[tail.start():words_at])
+                    or (stop is not None and start >= stop)):
+                break
+            title = f"{title} - {text}"
+            end = alt_end
+
+    part_spans = _span(g, 'part')
+    if len(part_spans) == 1 and stop is not None and part_spans[0][0] < stop:
+        # guessit's span covers the number only; the word before it is what
+        # sits between the title and the number.
+        between = cleaned[end:part_spans[0][1]]
+        words = re.sub(r'[\s._]+', ' ', between).strip(' -([')
+        if re.fullmatch(r'(?:part|pt)\.? ?\w+', words, re.IGNORECASE):
+            return f"{title} {words}", True
+    return title, False
+
+
 def parse_name(name: str, kind_hint: str | None = None,
                custom_patterns: list[str] = (),
                catalog_db: Path | None = None, *,
@@ -207,15 +301,13 @@ def parse_name(name: str, kind_hint: str | None = None,
     Fallback chain: guessit -> bare-number title ("1917.mkv") -> raw stem
     with separators mapped to spaces ("[REC]"), tagged source="raw" so the
     wizard can offer LLM cleaning for those.
+
+    `kind_hint` is "movie", "episode", or "show" for a show's own folder.
     """
     cleaned = pre_clean(name, custom_patterns)
-    options = {'type': kind_hint} if kind_hint else {}
-    # Release group is never used by any name we build, and guessit's
-    # heuristic for it eats real titles: in "WALL-E.2008.1080p.mkv" it reads
-    # "WALL" as the group and leaves the title as "E". Turning the rule off
-    # costs nothing and fixes every hyphenated title in that shape.
-    options['excludes'] = ['release_group']
-    g = guessit(cleaned, options)
+    is_show_folder = kind_hint == "show"
+    g = (_guess_show_folder(cleaned) if is_show_folder
+         else _guess(cleaned, kind_hint, False))
 
     def _first(key):
         val = g.get(key)
@@ -227,6 +319,9 @@ def parse_name(name: str, kind_hint: str | None = None,
     title = _first('title')
     year = _first('year')
     source = "guessit"
+    part_in_title = False
+    if title:
+        title, part_in_title = _full_title(g, cleaned, str(title))
 
     # Fold the country back into the title ("The Office (US)") — otherwise
     # re-parsing our own output would strip it and renames never settle.
@@ -265,6 +360,8 @@ def parse_name(name: str, kind_hint: str | None = None,
         part = int(part) if part is not None else None
     except (TypeError, ValueError):
         part = None
+    if part_in_title:
+        part = None
 
     episode_title = _first('episode_title')
     if isinstance(episode_title, str) and '-' in episode_title:
@@ -272,7 +369,7 @@ def parse_name(name: str, kind_hint: str | None = None,
         # breaking, but can leave a trailing "-GROUP" attached to episode_title.
         # Validate that the stripped release group actually matches the suffix
         # so genuinely hyphenated episode titles cannot be altered.
-        g_with_rg = guessit(cleaned, {'type': kind_hint} if kind_hint else {})
+        g_with_rg = _guess(cleaned, None if is_show_folder else kind_hint, True)
         rg = g_with_rg.get('release_group')
         rg_str = rg[0] if isinstance(rg, list) and rg else (rg if isinstance(rg, str) else '')
         rg_ep = g_with_rg.get('episode_title')
@@ -293,7 +390,7 @@ def parse_name(name: str, kind_hint: str | None = None,
         quality=str(screen_size) if screen_size is not None else None,
         date=date_val,
         episode_title=str(episode_title) if episode_title is not None else None,
-        kind=g.get('type', 'unknown'),
+        kind="episode" if is_show_folder else g.get('type', 'unknown'),
         source=source,
         edition=str(edition) if edition else None,
         part=part,

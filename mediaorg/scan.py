@@ -73,7 +73,8 @@ def scan_movies(movies_root: Path, custom_patterns: list[str] = ()) -> list[dict
     rows = []
     for folder_name in tqdm(folders, desc="Scanning Movies", unit="folder"):
         folder_path = movies_root / folder_name
-        p = parse_name(folder_name, custom_patterns=custom_patterns)
+        p = parse_name(folder_name, kind_hint="movie",
+                       custom_patterns=custom_patterns)
         try:
             video_files = sorted(
                 e.name for e in os.scandir(folder_path)
@@ -85,7 +86,7 @@ def scan_movies(movies_root: Path, custom_patterns: list[str] = ()) -> list[dict
         for vf in video_files:
             if year and quality:
                 break
-            pf = parse_name(vf, custom_patterns=custom_patterns)
+            pf = parse_name(vf, kind_hint="movie", custom_patterns=custom_patterns)
             year = year or pf.year
             quality = quality or pf.quality
         rows.append({
@@ -224,7 +225,8 @@ def scan_tv(tv_root: Path, custom_patterns: list[str] = ()) -> list[dict]:
     for show_path in tqdm(show_roots, desc="Scanning TV Shows", unit="show"):
         folder_name = '.' if show_path == tv_root else _rel(show_path, tv_root)
         # Parse the show's own directory name, never the path leading to it.
-        p = parse_name(show_path.name, custom_patterns=custom_patterns)
+        p = parse_name(show_path.name, kind_hint="show",
+                       custom_patterns=custom_patterns)
         episodes = _scan_show_episodes(show_path, custom_patterns)
         if not episodes:
             rows.append({
@@ -258,7 +260,8 @@ def scan_tv(tv_root: Path, custom_patterns: list[str] = ()) -> list[dict]:
     # covered, so any *other* unrecognised subtree beneath it lost both its
     # row and its fallback and disappeared without a trace.
     for unexplained in _unexplained_dirs(tv_root, show_roots):
-        p = parse_name(unexplained.name, custom_patterns=custom_patterns)
+        p = parse_name(unexplained.name, kind_hint="show",
+                       custom_patterns=custom_patterns)
         rows.append({
             'Show Folder': _rel(unexplained, tv_root), 'Folder Fixed': '',
             'Title': p.title, 'Title Fixed': '',
@@ -317,7 +320,8 @@ def scan_recursive(root: Path, custom_patterns: list[str] = (),
         except ValueError:
             folder_name = str(folder_path)
 
-        p = parse_name(folder_path.name, custom_patterns=custom_patterns)
+        p = parse_name(folder_path.name, kind_hint="movie",
+                       custom_patterns=custom_patterns)
         video_names = [vp.name for vp in video_paths]
 
         # Fill year/quality from video files when the folder name lacks them
@@ -325,7 +329,7 @@ def scan_recursive(root: Path, custom_patterns: list[str] = (),
         for vp in video_paths:
             if year and quality:
                 break
-            pf = parse_name(vp.name, custom_patterns=custom_patterns)
+            pf = parse_name(vp.name, kind_hint="movie", custom_patterns=custom_patterns)
             year = year or pf.year
             quality = quality or pf.quality
 
@@ -408,7 +412,8 @@ def scan_recursive_tv(root: Path, custom_patterns: list[str] = (),
             show_path = show_path.parent
 
         # Parse show title from the folder name
-        p_show = parse_name(show_path.name, custom_patterns=custom_patterns)
+        p_show = parse_name(show_path.name, kind_hint="show",
+                            custom_patterns=custom_patterns)
         # Parse season/episode/quality from the filename
         pf = parse_name(video_path.name, kind_hint="episode",
                         custom_patterns=custom_patterns)

@@ -39,11 +39,18 @@ BASICS_URL = "https://datasets.imdbws.com/title.basics.tsv.gz"
 
 DEFAULT_MIN_MOVIE_VOTES = 100
 DEFAULT_MIN_TV_VOTES = 50
+DEFAULT_MIN_EXTRA_VOTES = 500
+SUGGEST_MIN_VOTES = 1000   # never propose an obscure title as a spelling fix
+SCHEMA_VERSION = 2         # stored in PRAGMA user_version; bump on any change
 DOWNLOAD_TIMEOUT = 120
-MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024  # 512 MB safety ceiling
+MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024  # ceiling for downloads, not local files
 
 _GZIP_MAGIC = b"\x1f\x8b"
 _MOVIE_TYPES = frozenset({"movie", "tvMovie"})
+# Direct-to-video films ("The Animatrix", most animated Batman films) and
+# one-off specials. IMDb also files music videos and clips here, hence the
+# higher bar.
+_EXTRA_MOVIE_TYPES = frozenset({"video", "tvSpecial"})
 _TV_TYPES = frozenset({"tvSeries", "tvMiniSeries"})
 
 _LATIN_FOLD = str.maketrans({
@@ -66,11 +73,14 @@ _RESOLUTION_OR_CODEC_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Sequel boundaries that prefix matching must never strip across.
-_SEQUEL_MARKERS = frozenset({
-    "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x",
-    "part", "pt", "vol", "volume", "chapter",
-})
+# Spellings of the same thing that loose_key() treats as equal.
+_PART_WORDS = {"pt": "part", "part": "part", "vol": "volume",
+               "volume": "volume", "chapter": "chapter", "ch": "chapter"}
+_ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7",
+          "viii": "8", "ix": "9", "x": "10"}
+_COUNTING = {"i": "1", "one": "1", "two": "2", "three": "3", "four": "4",
+             "five": "5", "six": "6", "seven": "7", "eight": "8",
+             "nine": "9", "ten": "10"}
 
 # Release, edition, technical, and ripper tokens that guessit occasionally
 # leaves attached to a title when they appear in non-standard positions.
@@ -96,7 +106,8 @@ class CatalogMatch:
     year: int | None
     kind: str           # "movie" | "tv"
     votes: int
-    match_type: str     # "exact" | "year_fuzzy" | "prefix" | "unambiguous" | "ambiguous"
+    match_type: str     # "exact" | "year_fuzzy" | "unambiguous" | "ambiguous"
+                        # | "loose" | "prefix" | "suffix" | "typo"
 
 
 def catalog_path(folder: Path | str | None = None) -> Path:
@@ -136,6 +147,30 @@ def normalize_title(text: str) -> str:
     return s.strip()
 
 
+def loose_key(norm: str) -> str:
+    """The letters of an already normalized title, for near-identical names.
+
+    Ignores where the spaces and a leading article are, and writes numbers one
+    way: "Spiderman" / "Spider-Man", "MASH" / "M*A*S*H", "Matrix, The",
+    "Rocky 2" / "Rocky II", "Dune Part 2" / "Dune: Part Two".
+    """
+    words = norm.split()
+    if len(words) > 1 and words[-1] in ("the", "a", "an"):
+        words = words[:-1]
+    elif len(words) > 1 and words[0] in ("the", "a", "an"):
+        words = words[1:]
+    out: list[str] = []
+    for i, word in enumerate(words):
+        if i and words[i - 1] in _PART_WORDS:
+            word = _COUNTING.get(word, _ROMAN.get(word, word))
+        elif i:
+            word = _ROMAN.get(word, word)
+        out.append(_PART_WORDS.get(word, word) if i else word)
+    key = "".join(out)
+    # "A.I." is not an article followed by "I".
+    return key if len(key) >= 3 else norm.replace(" ", "")
+
+
 def _is_junk_tail_word(word: str) -> bool:
     w = word.lower()
     return w in _JUNK_TAIL_WORDS or bool(_RESOLUTION_OR_CODEC_RE.match(w))
@@ -147,7 +182,7 @@ def _map_kind_hint(kind_hint: str | None) -> str | None:
     k = kind_hint.lower()
     if k in ("movie", "tvmovie"):
         return "movie"
-    if k in ("episode", "tv", "tvseries", "tvminiseries"):
+    if k in ("episode", "show", "tv", "tvseries", "tvminiseries"):
         return "tv"
     return None
 
@@ -188,6 +223,9 @@ def _get_conn(db_path: Path | None = None) -> sqlite3.Connection | None:
     try:
         uri = f"{path.resolve().as_uri()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+            conn.close()     # built by another version; needs a rebuild
+            return None
         _cached_conn = conn
         _cached_sig = sig
         return conn
@@ -222,80 +260,135 @@ def catalog_stats(db_path: Path | None = None) -> dict | None:
 
 
 # --- Lookup ------------------------------------------------------------------
+#
+# Tried in order, each one looser than the last. A looser tier must agree on
+# more of the other evidence (the year, or being the only candidate) before it
+# is believed, because a wrong title is much worse than an untidy one:
+#
+#   1. same words                    "its always sunny in philadelphia"
+#   2. same letters                  "Spiderman", "Rocky 2", "Matrix, The"
+#   3. country tag set aside         "The Office (US)"
+#   4. release junk cut off the end  "Inception Special Collector Cut"
+#   5. text before a dash cut off    "01 - Iron Man" (same year only)
+#
+# Misspellings are not in that list. They go through suggest_title(), and
+# nothing it returns is used until the user has said yes to it.
 
-def _query_exact(conn: sqlite3.Connection, norm: str, year: int,
-                 target_kind: str | None) -> CatalogMatch | None:
-    if target_kind:
-        row = conn.execute(
-            "SELECT title, year, kind, votes FROM titles "
-            "WHERE norm_title = ? AND kind = ? AND year = ? "
-            "ORDER BY votes DESC LIMIT 1",
-            (norm, target_kind, year),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT title, year, kind, votes FROM titles "
-            "WHERE norm_title = ? AND year = ? "
-            "ORDER BY votes DESC LIMIT 1",
-            (norm, year),
-        ).fetchone()
-    if row:
-        return CatalogMatch(row[0], row[1] or None, row[2], row[3], "exact")
-    return None
+_COLUMNS = "title, year, kind, votes, alias, norm_title"
 
 
-def _query_year_fuzzy(conn: sqlite3.Connection, norm: str, year: int,
-                      target_kind: str | None) -> CatalogMatch | None:
-    if target_kind:
-        row = conn.execute(
-            "SELECT title, year, kind, votes FROM titles "
-            "WHERE norm_title = ? AND kind = ? AND year BETWEEN ? AND ? "
-            "ORDER BY ABS(year - ?) ASC, votes DESC LIMIT 1",
-            (norm, target_kind, year - 1, year + 1, year),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT title, year, kind, votes FROM titles "
-            "WHERE norm_title = ? AND year BETWEEN ? AND ? "
-            "ORDER BY ABS(year - ?) ASC, votes DESC LIMIT 1",
-            (norm, year - 1, year + 1, year),
-        ).fetchone()
-    if row:
-        mtype = "exact" if row[1] == year else "year_fuzzy"
-        return CatalogMatch(row[0], row[1] or None, row[2], row[3], mtype)
-    return None
+def _rows(conn: sqlite3.Connection, column: str, key: str,
+          kind: str | None) -> list[tuple]:
+    sql = f"SELECT {_COLUMNS} FROM titles WHERE {column} = ?"
+    args: list = [key]
+    if kind:
+        sql += " AND kind = ?"
+        args.append(kind)
+    return conn.execute(sql + " ORDER BY alias, votes DESC", args).fetchall()
 
 
-def _query_unambiguous(conn: sqlite3.Connection, norm: str,
-                       target_kind: str | None) -> CatalogMatch | None:
-    """Look up a title without a year constraint.
+def _near(rows: list[tuple], year: int, slack: int = 1) -> list[tuple]:
+    """Rows released within `slack` years of `year`, closest first.
 
-    If exactly one entry matches `(norm_title, kind)`, its year is returned
-    with `match_type='unambiguous'`. If multiple entries exist across different
-    years (e.g. 'The Thing' 1982 vs. 2011), the highest-voted title casing is
-    returned with `year=None` and `match_type='ambiguous'` so callers never
-    stamp a guessed remake year onto an undated file.
+    One year of slack covers festival versus general release dates. The sort
+    is stable, so a film's own title still beats another film's alias.
     """
-    if target_kind:
-        rows = conn.execute(
-            "SELECT title, year, kind, votes FROM titles "
-            "WHERE norm_title = ? AND kind = ? "
-            "ORDER BY votes DESC LIMIT 2",
-            (norm, target_kind),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT title, year, kind, votes FROM titles "
-            "WHERE norm_title = ? "
-            "ORDER BY votes DESC LIMIT 2",
-            (norm,),
-        ).fetchall()
+    return sorted((r for r in rows if r[1] and abs(r[1] - year) <= slack),
+                  key=lambda r: abs(r[1] - year))
+
+
+def _as_match(row: tuple, match_type: str, *, keep_year: bool = True) -> CatalogMatch:
+    return CatalogMatch(row[0], (row[1] or None) if keep_year else None,
+                        row[2], row[3], match_type)
+
+
+def _pick_same_words(rows: list[tuple], year: int | None) -> CatalogMatch | None:
     if not rows:
         return None
-    top = rows[0]
+    if year is not None:
+        near = _near(rows, year)
+        if near:
+            return _as_match(near[0],
+                             "exact" if near[0][1] == year else "year_fuzzy")
+        # Nothing by that name from around that year. The spelling of a title
+        # of its own is still safe to borrow, since the words are identical.
+        # An alias is not: "Ringu" from the wrong decade is some other film,
+        # and following the alias would rename it to a different title.
+        own = [r for r in rows if not r[4]]
+        # A show's files often carry the year the *episode* aired.
+        if not own and len(rows) == 1 and rows[0][2] == "tv" and year > rows[0][1]:
+            own = rows
+        return _as_match(own[0], "ambiguous", keep_year=False) if own else None
     if len(rows) == 1:
-        return CatalogMatch(top[0], top[1] or None, top[2], top[3], "unambiguous")
-    return CatalogMatch(top[0], None, top[2], top[3], "ambiguous")
+        return _as_match(rows[0], "unambiguous")
+    # Several releases share the name ("The Thing", 1982 and 2011). Which one
+    # this is cannot be known, so never supply a year.
+    own = [r for r in rows if not r[4]]
+    return _as_match(own[0], "ambiguous", keep_year=False) if own else None
+
+
+def _pick_same_letters(rows: list[tuple], year: int | None) -> CatalogMatch | None:
+    """As above, but the candidates have to agree on what the title is."""
+    if year is not None:
+        rows = _near(rows, year)
+        rows = [r for r in rows if abs(r[1] - year) == abs(rows[0][1] - year)]
+    own = [r for r in rows if not r[4]] or rows
+    if not own or len({normalize_title(r[0]) for r in own}) != 1:
+        return None
+    return _as_match(own[0], "loose", keep_year=year is not None or len(own) == 1)
+
+
+def _find(conn: sqlite3.Connection, title: str, year: int | None,
+          kind: str | None) -> CatalogMatch | None:
+    """Tiers 1 and 2."""
+    norm = normalize_title(title)
+    if not norm:
+        return None
+    match = _pick_same_words(_rows(conn, "norm_title", norm, kind), year)
+    if match is None:
+        match = _pick_same_letters(
+            _rows(conn, "loose", loose_key(norm), kind), year)
+    return match
+
+
+def _find_without_junk_tail(conn: sqlite3.Connection, title: str,
+                            year: int | None,
+                            kind: str | None) -> CatalogMatch | None:
+    """Tier 4: drop trailing release words, longest remaining title first.
+
+    Everything dropped must be a known release word. That is what stops "It
+    Comes at Night" (2017) being cut down to "It" (2017).
+    """
+    words = normalize_title(title).split()
+    while len(words) > 1 and _is_junk_tail_word(words[-1]):
+        words.pop()
+        match = _pick_same_words(
+            _rows(conn, "norm_title", " ".join(words), kind), year)
+        if match is not None and match.match_type != "ambiguous":
+            return CatalogMatch(match.title, match.year, match.kind,
+                                match.votes, "prefix")
+    return None
+
+
+def _find_after_dash(conn: sqlite3.Connection, title: str, year: int | None,
+                     kind: str | None) -> CatalogMatch | None:
+    """Tier 5: "01 - Iron Man", "Quentin Tarantino - Pulp Fiction"."""
+    if year is None:
+        return None
+    parts = re.split(r"\s+[-\u2013\u2014]\s+", title)
+    if len(parts) < 2:
+        # Scene releases put the group first, in lower case and without
+        # spaces: "blow-how.to.be.single". At least two words must be left, so
+        # an unlisted "half-light" is not mistaken for "Light".
+        tagged = re.match(r"[a-z0-9]{2,10}-(\S+\s.+)$", title)
+        if not tagged:
+            return None
+        parts = [tagged.group(1)]
+    match = _pick_same_words(
+        _rows(conn, "norm_title", normalize_title(parts[-1]), kind), year)
+    if match is None or match.match_type != "exact":
+        return None
+    return CatalogMatch(match.title, match.year, match.kind, match.votes, "suffix")
 
 
 def lookup_title(title: str, year: int | None = None,
@@ -303,88 +396,121 @@ def lookup_title(title: str, year: int | None = None,
                  db_path: Path | None = None) -> CatalogMatch | None:
     """Look up `(title, year, kind_hint)` in the local SQLite catalog.
 
-    Returns a :class:`CatalogMatch` or ``None`` if the catalog is not
-    installed or no match is found.
+    Returns a :class:`CatalogMatch`, or ``None`` if the catalog is not
+    installed or nothing matches confidently. ``match.year`` is only ever set
+    when the release is known, so callers may use it to fill in a missing one.
     """
     if not title:
         return None
     conn = _get_conn(db_path)
     if conn is None:
         return None
-
-    norm = normalize_title(title)
-    if not norm:
-        return None
-    target_kind = _map_kind_hint(kind_hint)
-    country_match = _COUNTRY_SUFFIX_RE.search(title)
-
+    kind = _map_kind_hint(kind_hint)
     try:
-        # Tier 1 & 2: Exact normalized title + exact or +-1 year.
-        if year is not None:
-            match = _query_exact(conn, norm, year, target_kind)
-            if match is not None:
-                return match
-            match = _query_year_fuzzy(conn, norm, year, target_kind)
-            if match is not None:
-                return match
-
-        # Check exact normalized title before prefix stripping so a full title
-        # already in the catalog is never truncated to a shorter prefix.
-        match = _query_unambiguous(conn, norm, target_kind)
+        match = _find(conn, title, year, kind)
         if match is not None:
             return match
-
-        # If the title carries a parenthesized country code ("The Office (US)"),
-        # match the base title in the catalog while preserving the country tag.
-        if country_match:
-            base_title = title[:country_match.start()].strip()
-            base_m = lookup_title(
-                base_title,
-                year,
-                kind_hint=kind_hint,
-                db_path=db_path,
-            )
-            if base_m is not None:
-                code = country_match.group(1)
-                resolved_year = year if year is not None else base_m.year
-                return CatalogMatch(
-                    f"{base_m.title} ({code})",
-                    resolved_year,
-                    base_m.kind,
-                    base_m.votes,
-                    base_m.match_type,
-                )
-            return None
-
-        # Tier 3: Word-boundary prefix match (longest prefix wins).
-        # The stripped tail must consist entirely of release/edition/technical
-        # tokens so a multi-word title absent from the catalog (e.g.
-        # "[It Comes at Night].2017.1080p.mkv") can never be truncated to a
-        # shorter unrelated movie ("It" 2017).
-        words = norm.split()
-        if len(words) >= 2:
-            for k in range(len(words) - 1, 0, -1):
-                tail = words[k:]
-                if any(
-                    not _is_junk_tail_word(w)
-                    and (w.isdigit() or w in _SEQUEL_MARKERS)
-                    for w in tail
-                ):
-                    continue
-                if not all(_is_junk_tail_word(w) for w in tail):
-                    continue
-                prefix = " ".join(words[:k])
-                if year is not None:
-                    m = (_query_exact(conn, prefix, year, target_kind)
-                         or _query_year_fuzzy(conn, prefix, year, target_kind))
-                else:
-                    m = _query_unambiguous(conn, prefix, target_kind)
-                if m is not None:
-                    return CatalogMatch(m.title, m.year, m.kind, m.votes, "prefix")
+        country = _COUNTRY_SUFFIX_RE.search(title)
+        if country:
+            base = _find(conn, title[:country.start()], year, kind)
+            if base is None:
+                return None
+            return CatalogMatch(f"{base.title} ({country.group(1)})",
+                                year if year is not None else base.year,
+                                base.kind, base.votes, base.match_type)
+        return (_find_without_junk_tail(conn, title, year, kind)
+                or _find_after_dash(conn, title, year, kind))
     except sqlite3.Error:
         return None
 
-    return None
+
+# --- Misspellings ------------------------------------------------------------
+
+def _edit_distance(a: str, b: str, limit: int) -> int:
+    """Typing mistakes between `a` and `b`; `limit` + 1 means "too many".
+
+    Counts a swapped pair of letters ("Incpetion") as one mistake, not two.
+    """
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    before: list[int] = []
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cost = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb))
+            if i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb:
+                cost = min(cost, before[j - 2] + 1)
+            cur.append(cost)
+        if min(cur) > limit:
+            return limit + 1
+        before, prev = prev, cur
+    return prev[-1]
+
+
+def suggest_title(title: str, year: int | None = None,
+                  kind_hint: str | None = None,
+                  db_path: Path | None = None) -> CatalogMatch | None:
+    """The one well-known title `title` is probably a misspelling of, or None.
+
+    A guess, to be shown to the user and never applied by itself: "The Bay" and
+    "The Boy" are one letter apart and both real. Films need a year, short
+    titles are not attempted, and any number in the title has to match exactly
+    (or "Rocky 4" would be offered for "Rocky 3").
+    """
+    kind = _map_kind_hint(kind_hint)
+    key = loose_key(normalize_title(title))
+    if kind is None or (kind == "movie" and year is None) or len(key) < 6:
+        return None
+    conn = _get_conn(db_path)
+    if conn is None:
+        return None
+    limit = 2 if len(key) >= 12 else 1
+    sql = (f"SELECT {_COLUMNS}, loose FROM titles WHERE kind = ? "
+           "AND votes >= ? AND length(loose) BETWEEN ? AND ?")
+    args: list = [kind, SUGGEST_MIN_VOTES, len(key) - limit, len(key) + limit]
+    if kind == "movie":
+        sql += " AND year BETWEEN ? AND ?"
+        args += [year - 1, year + 1]
+    try:
+        rows = conn.execute(sql, args).fetchall()
+    except sqlite3.Error:
+        return None
+
+    # One mistake can spoil at most two neighbouring pieces, so of 2n + 1
+    # pieces at least one survives intact. Checking for that first skips the
+    # slow comparison for nearly every row.
+    count = 2 * limit + 1
+    cuts = [len(key) * i // count for i in range(count + 1)]
+    pieces = [key[a:b] for a, b in zip(cuts, cuts[1:])]
+    digits = re.findall(r"\d+", key)
+
+    best: dict[str, tuple] = {}
+    best_distance = limit + 1
+    for row in rows:
+        other = row[6]
+        if (not any(p in other for p in pieces)
+                or re.findall(r"\d+", other) != digits):
+            continue
+        distance = _edit_distance(key, other, limit)
+        if distance < best_distance:
+            best, best_distance = {}, distance
+        if distance == best_distance <= limit:
+            best.setdefault(normalize_title(row[0]), row)
+    if len(best) != 1:
+        return None
+    return _as_match(next(iter(best.values())), "typo")
+
+
+# --- Using the catalog -------------------------------------------------------
+
+def file_title(title: str) -> str:
+    """A catalog title in the form it should take in a file name.
+
+    The planner strips characters file systems refuse, which is fine for a
+    colon but glues words together at a slash: "Face/Off" became "FaceOff".
+    """
+    return re.sub(r"\s*[/\\]\s*|\u00b7", "-", title)
 
 
 def refine_parsed(parsed, kind_hint: str | None = None,
@@ -406,32 +532,19 @@ def refine_parsed(parsed, kind_hint: str | None = None,
         return parsed
 
     hint = kind_hint or ("episode" if parsed.kind == "episode" else None)
-    match = lookup_title(
-        parsed.title,
-        parsed.year,
-        kind_hint=hint,
-        db_path=db_path,
-    )
+    match = lookup_title(parsed.title, parsed.year, kind_hint=hint,
+                         db_path=db_path)
     if match is None:
         return parsed
 
-    can_backfill_year = match.match_type in ("exact", "year_fuzzy", "unambiguous")
-
-    if parsed.source == "raw":
-        parsed.title = match.title
-        if parsed.year is None and match.year is not None and can_backfill_year:
-            parsed.year = match.year
-        parsed.source = "catalog"
-    elif match.match_type == "prefix":
-        parsed.title = match.title
-        if parsed.year is None and match.year is not None and can_backfill_year:
-            parsed.year = match.year
+    if parsed.source == "raw" or match.match_type == "prefix":
+        parsed.title = file_title(match.title)
+        parsed.year = parsed.year or match.year
         parsed.source = "catalog"
     elif (parsed.year is None
           and match.year is not None
-          and can_backfill_year
           and parsed.title.strip().isdigit()
-          and hint != "episode"
+          and _map_kind_hint(hint) != "tv"
           and parsed.season is None
           and not parsed.episodes):
         parsed.year = match.year
@@ -440,36 +553,95 @@ def refine_parsed(parsed, kind_hint: str | None = None,
     return parsed
 
 
-def clean_titles_with_catalog(filenames: Iterable[str],
-                              custom_patterns: list[str] = (),
-                              db_path: Path | None = None) -> dict[str, dict]:
-    """Match a batch of filenames against the local catalog.
+@dataclass
+class LibraryFixes:
+    """What the catalog has to say about a scanned library.
 
-    Returns ``{original_filename: {'title': ..., 'year': ..., 'quality': ...}}``
-    in the same format as :func:`mediaorg.llm.clean_titles_with_llm` so the
-    rename planner can consume either interchangeably.
+    `fixes` goes straight to the rename planner. `suggestions` are probable
+    misspellings, as ``(planner keys, name on disk, match)``, for the user to
+    accept or not.
+    """
+    fixes: dict[tuple, dict]
+    suggestions: list[tuple[list[tuple], str, CatalogMatch]]
+    checked: int = 0
+    unknown: int = 0
+
+    def accept(self, index: int) -> None:
+        keys, _name, match = self.suggestions[index]
+        for key in keys:
+            self.fixes[key] = _fix(match)
+
+
+def _fix(match: CatalogMatch, *, uses_part: bool = False) -> dict:
+    fix = {"title": file_title(match.title),
+           "year": str(match.year) if match.year else ""}
+    if uses_part:
+        fix["part"] = None
+    return fix
+
+
+def match_library(movies: Iterable[tuple[str, list[str], int | None]],
+                  shows: Iterable[tuple[str, str, list[str]]],
+                  custom_patterns: list[str] = (),
+                  db_path: Path | None = None) -> LibraryFixes:
+    """Match everything a scan found against the catalog.
+
+    `movies` is ``(folder, video files, year or None)`` and `shows` is
+    ``(folder, name to parse, episode files that carry their own title)``.
     """
     from .parse import parse_name
 
-    results: dict[str, dict] = {}
-    for name in filenames:
-        p = parse_name(name, custom_patterns=custom_patterns, catalog_db=db_path)
-        m = lookup_title(
-            p.title,
-            p.year,
-            kind_hint="episode" if p.kind == "episode" else None,
-            db_path=db_path,
-        )
-        if m is not None:
-            is_ep = p.kind == "episode" or p.season is not None or bool(p.episodes)
-            can_backfill = m.match_type in ("exact", "year_fuzzy", "unambiguous")
-            year_val = p.year if is_ep else (p.year or (m.year if can_backfill else None))
-            results[str(name)] = {
-                "title": m.title,
-                "year": str(year_val) if year_val else "",
-                "quality": str(p.quality) if p.quality else "",
-            }
-    return results
+    out = LibraryFixes({}, [])
+    typos: dict[tuple, int] = {}      # what was misread -> index in suggestions
+
+    def consider(key: tuple, name: str, hint: str, year: int | None = None) -> None:
+        out.checked += 1
+        parsed = parse_name(name, kind_hint=hint, custom_patterns=custom_patterns,
+                            use_catalog=False)
+        year = parsed.year or year
+        kind = "movie" if hint == "movie" else "tv"
+        match, uses_part = None, False
+        if parsed.part:
+            # "Dune.Part.Two.mkv": part of the title, or disc two of a film?
+            match = lookup_title(f"{parsed.title} part {parsed.part}", year,
+                                 kind_hint=kind, db_path=db_path)
+            uses_part = match is not None
+        if match is None:
+            match = lookup_title(parsed.title, year, kind_hint=kind,
+                                 db_path=db_path)
+        if match is not None:
+            fix = _fix(match, uses_part=uses_part)
+            if parsed.year:
+                fix["year"] = ""     # the name already says; leave it alone
+            out.fixes[key] = fix
+            return
+        misread = (normalize_title(parsed.title), year, kind)
+        if misread in typos:
+            out.suggestions[typos[misread]][0].append(key)
+            return
+        guess = suggest_title(parsed.title, year, kind_hint=kind, db_path=db_path)
+        if guess is None:
+            out.unknown += 1
+            return
+        if parsed.year:
+            guess = CatalogMatch(guess.title, None, guess.kind, guess.votes,
+                                 guess.match_type)
+        typos[misread] = len(out.suggestions)
+        out.suggestions.append(([key], name, guess))
+
+    for folder, files, year in movies:
+        if folder != ".":
+            consider(("movie", folder), re.split(r"[/\\]", folder)[-1],
+                     "movie", year)
+        for name in files:
+            consider(("movie", folder, name), name, "movie",
+                     year if folder != "." else None)
+    for folder, name, episodes in shows:
+        if not episodes:
+            consider(("tv", folder), name, "show")
+        for episode in episodes:
+            consider(("tv", folder, episode), episode, "episode")
+    return out
 
 
 # --- Catalog Builder / Updater -----------------------------------------------
@@ -477,7 +649,7 @@ def clean_titles_with_catalog(filenames: Iterable[str],
 class _BoundedHashStream(io.RawIOBase):
     """Wraps a byte stream to enforce a size limit and compute SHA-256."""
 
-    def __init__(self, raw, max_bytes: int = MAX_DOWNLOAD_BYTES):
+    def __init__(self, raw, max_bytes: int | None = MAX_DOWNLOAD_BYTES):
         self._raw = raw
         self._max_bytes = max_bytes
         self.total_bytes = 0
@@ -491,7 +663,7 @@ class _BoundedHashStream(io.RawIOBase):
         if not data:
             return 0
         self.total_bytes += len(data)
-        if self.total_bytes > self._max_bytes:
+        if self._max_bytes is not None and self.total_bytes > self._max_bytes:
             raise ValueError(
                 f"Dataset stream exceeded safety limit ({self._max_bytes} bytes)"
             )
@@ -505,7 +677,7 @@ def _open_tsv_lines(
     source: str | Path,
     timeout: int = DOWNLOAD_TIMEOUT,
     expected_sha256: str | None = None,
-    max_bytes: int = MAX_DOWNLOAD_BYTES,
+    max_bytes: int | None = MAX_DOWNLOAD_BYTES,
 ):
     """Yield UTF-8 text lines from a local `.tsv`/`.tsv.gz` path or a URL.
 
@@ -525,6 +697,8 @@ def _open_tsv_lines(
             raw_fh = urllib.request.urlopen(req, timeout=timeout, context=ctx)
         else:
             raw_fh = open(Path(source), "rb")
+            # The user's own file, and unpacked it is about 1 GB.
+            max_bytes = None
 
         bounded = _BoundedHashStream(raw_fh, max_bytes=max_bytes)
         buf = io.BufferedReader(bounded)
@@ -627,6 +801,8 @@ def build_catalog(
             "  year INTEGER NOT NULL DEFAULT 0,"
             "  title TEXT NOT NULL,"
             "  votes INTEGER NOT NULL DEFAULT 0,"
+            "  alias INTEGER NOT NULL DEFAULT 0,"   # 1: found by original title
+            "  loose TEXT NOT NULL DEFAULT '',"
             "  PRIMARY KEY (norm_title, kind, year)"
             ") WITHOUT ROWID"
         )
@@ -638,15 +814,19 @@ def build_catalog(
         )
 
         upsert_sql = (
-            "INSERT INTO titles (norm_title, kind, year, title, votes) "
-            "VALUES (?, ?, ?, ?, ?) "
+            "INSERT INTO titles "
+            "(norm_title, kind, year, title, votes, alias, loose) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(norm_title, kind, year) DO UPDATE SET "
             "  title = excluded.title, "
-            "  votes = excluded.votes "
-            "WHERE excluded.votes > titles.votes"
+            "  votes = excluded.votes, "
+            "  alias = excluded.alias "
+            # A film's own title outranks a more popular film's original one.
+            "WHERE excluded.alias < titles.alias OR "
+            "(excluded.alias = titles.alias AND excluded.votes > titles.votes)"
         )
 
-        batch: list[tuple[str, str, int, str, int]] = []
+        batch: list[tuple] = []
         first = True
 
         for line in _open_tsv_lines(basics_src, timeout=timeout, expected_sha256=b_sha):
@@ -664,6 +844,9 @@ def build_catalog(
             if title_type in _MOVIE_TYPES:
                 kind = "movie"
                 min_votes = min_movie_votes
+            elif title_type in _EXTRA_MOVIE_TYPES:
+                kind = "movie"
+                min_votes = max(min_movie_votes, DEFAULT_MIN_EXTRA_VOTES)
             elif title_type in _TV_TYPES:
                 kind = "tv"
                 min_votes = min_tv_votes
@@ -679,11 +862,13 @@ def build_catalog(
             if not norm_primary:
                 continue
 
-            batch.append((norm_primary, kind, year_val, primary_title, num_votes))
+            batch.append((norm_primary, kind, year_val, primary_title,
+                          num_votes, 0, loose_key(norm_primary)))
             if original_title and original_title != r"\N":
                 norm_orig = normalize_title(original_title)
                 if norm_orig and norm_orig != norm_primary:
-                    batch.append((norm_orig, kind, year_val, primary_title, num_votes))
+                    batch.append((norm_orig, kind, year_val, primary_title,
+                                  num_votes, 1, loose_key(norm_orig)))
 
             if len(batch) >= 10000:
                 conn.executemany(upsert_sql, batch)
@@ -692,6 +877,10 @@ def build_catalog(
         if batch:
             conn.executemany(upsert_sql, batch)
             batch.clear()
+
+        conn.execute("CREATE INDEX titles_loose ON titles (loose)")
+        conn.execute("CREATE INDEX titles_kind_year ON titles (kind, year)")
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
         counts = dict(
             conn.execute("SELECT kind, COUNT(*) FROM titles GROUP BY kind").fetchall()

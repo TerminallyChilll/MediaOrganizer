@@ -7,8 +7,10 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from mediaorg import catalog, doctor, wizard
+from mediaorg import catalog, doctor, excel, scan, wizard
+from mediaorg.execute import execute
 from mediaorg.parse import parse_name
+from mediaorg.plan import NamingScheme
 
 SAMPLE_RATINGS = """\
 tconst\taverageRating\tnumVotes
@@ -29,6 +31,13 @@ tt9990001\t5.0\t10
 tt9990002\t6.5\t5000
 tt9990003\t7.0\t5000
 tt0133094\t6.0\t500
+tt0145487\t7.4\t900000
+tt0066026\t7.4\t80000
+tt0079817\t7.3\t240000
+tt15239678\t8.5\t600000
+tt4912910\t7.7\t390000
+tt0119094\t7.3\t400000
+tt2661044\t7.6\t280000
 """
 
 SAMPLE_BASICS = """\
@@ -47,6 +56,13 @@ tt0386676\ttvSeries\tThe Office\tThe Office\t0\t2005\t2013\t22\tComedy
 tt0211915\tmovie\tAmélie\tLe Fabuleux Destin d'Amélie Poulain\t0\t2001\t\\N\t122\tComedy,Romance
 tt0084787\tmovie\tThe Thing\tThe Thing\t0\t1982\t\\N\t109\tHorror,Sci-Fi
 tt0905372\tmovie\tThe Thing\tThe Thing\t0\t2011\t\\N\t103\tHorror,Sci-Fi
+tt0145487\tmovie\tSpider-Man\tSpider-Man\t0\t2002\t\\N\t121\tAction
+tt0066026\tmovie\tM*A*S*H\tMASH\t0\t1970\t\\N\t116\tComedy
+tt0079817\tmovie\tRocky II\tRocky II\t0\t1979\t\\N\t119\tDrama
+tt15239678\tmovie\tDune: Part Two\tDune: Part Two\t0\t2024\t\\N\t166\tAction
+tt4912910\tmovie\tMission: Impossible - Fallout\tMission: Impossible - Fallout\t0\t2018\t\\N\t147\tAction
+tt0119094\tmovie\tFace/Off\tFace/Off\t0\t1997\t\\N\t138\tAction
+tt2661044\ttvSeries\tThe 100\tThe 100\t0\t2014\t2020\t43\tDrama
 tt9990001\tmovie\tToo Few Votes\tToo Few Votes\t0\t2020\t\\N\t90\tDrama
 tt9990002\tmovie\tAdult Film\tAdult Film\t1\t2020\t\\N\t90\tAdult
 tt9990003\tshort\tSome Short\tSome Short\t0\t2020\t\\N\t15\tShort
@@ -94,14 +110,14 @@ def test_normalize_title_handles_punctuation_accents_and_apostrophes():
 def test_build_catalog_filters_and_deduplicates(sample_catalog):
     stats = catalog.catalog_stats(sample_catalog)
     assert stats is not None
-    # 10 unique movie primary titles + 1 French originalTitle alias for Amélie = 11 movie rows
-    assert stats["movie_count"] == 11
-    assert stats["tv_count"] == 3
-    assert stats["total"] == 14
+    # 16 distinct movies, plus an original-title alias for Amélie and M*A*S*H.
+    assert stats["movie_count"] == 18
+    assert stats["tv_count"] == 4
+    assert stats["total"] == 22
 
     # Doctor count matches catalog_stats()['total'] exactly.
     doc_status, doc_msg = doctor.check_catalog()
-    assert doc_status == "OK" and "14 title entries" in doc_msg
+    assert doc_status == "OK" and "22 title entries" in doc_msg
 
     # Low votes, adult titles, and shorts must be excluded.
     assert catalog.lookup_title("Too Few Votes") is None
@@ -236,38 +252,130 @@ def test_parse_name_uses_catalog_as_backup(sample_catalog):
     assert parse_name("The Office (US)", kind_hint="episode").title == "The Office (US)"
 
 
-def test_clean_titles_with_catalog_returns_canonical_titles(sample_catalog):
-    cleaned = catalog.clean_titles_with_catalog([
-        "Its.Always.Sunny.in.Philadelphia.S14E03.1080p.mkv",
-        "[REC].2007.1080p.mkv",
-        "1917.1080p.BluRay.mkv",
-        "The.Office.US.S01E01.mkv",
-        "It.Comes.at.Night.2017.1080p.mkv",
-    ])
-    assert cleaned["Its.Always.Sunny.in.Philadelphia.S14E03.1080p.mkv"]["title"] == (
-        "It's Always Sunny in Philadelphia"
-    )
-    assert cleaned["[REC].2007.1080p.mkv"] == {
-        "title": "REC",
-        "year": "2007",
-        "quality": "1080p",
-    }
-    assert cleaned["1917.1080p.BluRay.mkv"] == {
-        "title": "1917",
-        "year": "2019",
-        "quality": "1080p",
-    }
-    # Country suffix ("(US)") is preserved and lookup_title retains the catalog year.
-    m_office = catalog.lookup_title("The Office (US)", kind_hint="episode")
-    assert m_office is not None
-    assert m_office.title == "The Office (US)"
-    assert m_office.year == 2005
-    assert cleaned["The.Office.US.S01E01.mkv"]["title"] == "The Office (US)"
-    assert cleaned["The.Office.US.S01E01.mkv"]["year"] == ""
-    # Episode lookup does not cross-match a movie ("It" 2017) when kind_hint="episode".
-    assert catalog.lookup_title("It", kind_hint="episode") is None
-    # Non-catalog movie whose prefix matches "It" (2017) must not be truncated.
-    assert "It.Comes.at.Night.2017.1080p.mkv" not in cleaned
+def _fix(name, year=None, **kw):
+    """What match_library makes of one movie file (None: left alone)."""
+    found = catalog.match_library([(".", [name], None)] if year is None
+                                  else [("Folder", [name], year)], [], **kw)
+    folder = "." if year is None else "Folder"
+    return found.fixes.get(("movie", folder, name))
+
+
+@pytest.mark.parametrize("name,title", [
+    ("spiderman.2002.1080p.mkv", "Spider-Man"),
+    ("Spider Man (2002).mkv", "Spider-Man"),
+    ("MASH.1970.mkv", "M*A*S*H"),
+    ("Matrix, The (1999).mkv", "The Matrix"),
+    ("matrix.1999.mkv", "The Matrix"),
+    ("Rocky.2.1979.mkv", "Rocky II"),
+    ("Dune.Part.2.2024.mkv", "Dune: Part Two"),
+    ("Dune Part Two (2024).mkv", "Dune: Part Two"),
+    ("Mission Impossible - Fallout (2018).mkv", "Mission: Impossible - Fallout"),
+    ("Mission.Impossible.Fallout.2018.mkv", "Mission: Impossible - Fallout"),
+    ("face.off.1997.mkv", "Face-Off"),        # "/" cannot be in a file name
+    ("01 - Inception (2010).mkv", "Inception"),
+    ("grp-mission.impossible.fallout.2018.mkv", "Mission: Impossible - Fallout"),
+    ("wall-e.2008.mkv", "WALL-E"),
+])
+def test_untidy_names_find_the_real_title(sample_catalog, name, title):
+    assert _fix(name)["title"] == title
+
+
+@pytest.mark.parametrize("name", [
+    "It.Comes.at.Night.2017.1080p.mkv",      # not "It" (2017)
+    "Rocky.3.1979.mkv",                      # not "Rocky II"
+    "Spiderman.1967.mkv",                    # some other Spiderman
+    "Le Fabuleux Destin d'Amelie Poulain 1950.mkv",   # alias, wrong decade
+    "Holiday.Video.Beach.mkv",
+])
+def test_uncertain_names_are_left_alone(sample_catalog, name):
+    assert _fix(name) is None
+
+
+def test_part_number_is_not_repeated_after_the_title(sample_catalog):
+    # Without a year guessit reports "Dune", part 2.
+    fix = _fix("Dune.Part.Two.mkv", year=2024)
+    assert fix["title"] == "Dune: Part Two" and fix["part"] is None
+
+
+def test_file_borrows_the_year_of_its_folder(sample_catalog):
+    assert _fix("the.thing.mkv", year=2011)["year"] == "2011"
+    assert _fix("the.thing.mkv")["year"] == ""
+
+
+def test_own_title_beats_a_more_popular_films_original_title(tmp_path):
+    ratings, basics = tmp_path / "r.tsv", tmp_path / "b.tsv"
+    ratings.write_text("tconst\tr\tnumVotes\ntt1\t5\t200\ntt2\t9\t900000\n",
+                       encoding="utf-8")
+    basics.write_text(
+        "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\n"
+        "tt1\tmovie\tHaven\tHaven\t0\t2010\n"
+        "tt2\tmovie\tShelter\tHaven\t0\t2010\n", encoding="utf-8")
+    db = tmp_path / "c.db"
+    catalog.build_catalog(db, basics_source=basics, ratings_source=ratings)
+    assert catalog.lookup_title("Haven", 2010, "movie", db).title == "Haven"
+
+
+def test_movies_and_shows_do_not_cross_match(sample_catalog):
+    found = catalog.match_library(
+        [("breaking bad", [], None)],
+        [("breaking bad", "breaking bad", []), ("inception", "inception", [])])
+    assert found.fixes == {("tv", "breaking bad"):
+                           {"title": "Breaking Bad", "year": "2008"}}
+
+
+def test_misspellings_are_suggested_not_applied(sample_catalog):
+    found = catalog.match_library(
+        [("Incpetion (2010)", ["Incpetion.2010.mkv"], None)],
+        [("Braking Bad", "Braking Bad", [])])
+    assert found.fixes == {}
+    assert [m.title for _k, _n, m in found.suggestions] == ["Inception",
+                                                            "Breaking Bad"]
+    found.accept(0)
+    # One yes covers the folder and the file in it.
+    assert found.fixes[("movie", "Incpetion (2010)")]["title"] == "Inception"
+    assert found.fixes[("movie", "Incpetion (2010)",
+                        "Incpetion.2010.mkv")]["title"] == "Inception"
+    assert ("tv", "Braking Bad") not in found.fixes
+
+
+def test_suggestions_stay_quiet_when_unsure(sample_catalog):
+    assert catalog.suggest_title("Incpetion", None, "movie") is None   # no year
+    assert catalog.suggest_title("Incpetion", 1990, "movie") is None
+    assert catalog.suggest_title("Se8en", 1995, "movie") is None       # digits
+    assert catalog.suggest_title("Io", 2017, "movie") is None          # too short
+
+
+@pytest.mark.parametrize("a,b,limit,want", [
+    ("inception", "inception", 2, 0), ("incpetion", "inception", 2, 1),
+    ("incption", "inception", 2, 1), ("abc", "xyz", 2, 3),
+    ("abc", "abcdef", 2, 3), ("kitten", "sitting", 3, 3),
+])
+def test_edit_distance(a, b, limit, want):
+    assert catalog._edit_distance(a, b, limit) == want
+
+
+def test_catalog_from_another_version_is_ignored_not_misread(sample_catalog):
+    import sqlite3
+    catalog._close_cached()
+    conn = sqlite3.connect(sample_catalog)
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+    assert catalog.catalog_stats() is None
+    assert catalog.lookup_title("Inception", 2010) is None
+    status, msg = doctor.check_catalog()
+    assert status == "WARN" and "--update-catalog" in msg
+
+
+def test_download_limit_does_not_apply_to_local_files(tmp_path):
+    big = tmp_path / "title.basics.tsv"
+    big.write_text("x" * 5000, encoding="utf-8")
+    assert "".join(catalog._open_tsv_lines(big, max_bytes=100)) == "x" * 5000
+
+
+def test_undated_name_with_junk_gets_its_year(sample_catalog):
+    p = parse_name("Inception Special Collector Cut.mkv", kind_hint="movie")
+    assert (p.title, p.year) == ("Inception", 2010)
 
 
 def test_cached_conn_closed_when_catalog_missing(sample_catalog, tmp_path):
@@ -277,27 +385,64 @@ def test_cached_conn_closed_when_catalog_missing(sample_catalog, tmp_path):
     assert catalog._cached_conn is None
 
 
-def test_wizard_renaming_engine_option_4_uses_catalog(sample_catalog, monkeypatch):
-    df_m = pd.DataFrame([{"Folder Name": "[REC].2007", "Video Files": "[REC].2007.1080p.mkv"}])
+def _answers(monkeypatch, *replies):
+    queue = iter(replies)
+    monkeypatch.setattr("builtins.input", lambda *a: next(queue))
+
+
+def test_catalog_engine_is_the_default_once_installed(sample_catalog, monkeypatch):
+    df_m = pd.DataFrame([{"Folder Name": "[REC].2007",
+                          "Video Files": "[REC].2007.1080p.mkv"},
+                         {"Folder Name": "Incpetion (2010)", "Video Files": ""}])
     df_t = pd.DataFrame([{"Show Folder": "Its Always Sunny in Philadelphia",
-                          "Episode File": "Season 1/Its.Always.Sunny.in.Philadelphia.S01E01.mkv"}])
+                          "Episode File": "Season 1/Its.Always.Sunny.S01E01.mkv"}])
+    _answers(monkeypatch, "", "")          # default engine, no spelling fixes
+    res = wizard._ask_llm_results(df_m, df_t, [])
+    assert res[("movie", "[REC].2007")]["title"] == "REC"
+    assert res[("tv", "Its Always Sunny in Philadelphia")]["title"] == (
+        "It's Always Sunny in Philadelphia")
+    assert ("movie", "Incpetion (2010)") not in res
 
-    # Default 'n' (raw candidates only, computed with use_catalog=False):
-    answers_n = iter(["4", "n"])
-    monkeypatch.setattr("builtins.input", lambda *a: next(answers_n))
-    monkeypatch.setattr(wizard, "_stdin_is_interactive", lambda: True)
-    res_n = wizard._ask_llm_results(df_m, df_t, [])
-    assert res_n["[REC].2007"]["title"] == "REC"
-    assert "Its Always Sunny in Philadelphia" not in res_n
+    _answers(monkeypatch, "", "9", "1")    # out of range is asked again
+    res = wizard._ask_llm_results(df_m, df_t, [])
+    assert res[("movie", "Incpetion (2010)")]["title"] == "Inception"
 
-    # 'y' (all names):
-    answers_y = iter(["4", "y"])
-    monkeypatch.setattr("builtins.input", lambda *a: next(answers_y))
-    res_y = wizard._ask_llm_results(df_m, df_t, [])
-    assert res_y["[REC].2007"]["title"] == "REC"
-    assert res_y["Its Always Sunny in Philadelphia"]["title"] == (
-        "It's Always Sunny in Philadelphia"
-    )
+
+def test_without_a_catalog_the_default_engine_is_unchanged(monkeypatch):
+    _answers(monkeypatch, "")
+    assert wizard._ask_llm_results(None, None, []) == {}
+
+
+def test_catalog_renames_settle_after_one_pass(sample_catalog, tmp_path, monkeypatch, touch):
+    """Rename, scan again, plan again: the second plan has to be empty."""
+    monkeypatch.setenv("MEDIAORG_JOURNAL", str(tmp_path / "j.jsonl"))
+    movies, tv = tmp_path / "Movies", tmp_path / "TV"
+    for name in ["spiderman.2002.1080p", "MASH.1970.1080p", "face.off.1997.1080p",
+                 "Mission Impossible - Fallout (2018) [1080p]", "rocky.2.1979.1080p",
+                 "Dune.Part.Two.2024.1080p", "wall-e.2008.1080p",
+                 "Matrix, The (1999) [1080p]", "[REC].2007.1080p"]:
+        touch(movies / name / f"{name}.mkv")
+    touch(movies / "The Thing (2011)" / "thing.mkv")
+    touch(tv / "breaking bad" / "Season 1" / "breaking.bad.s01e01.720p.mkv")
+    touch(tv / "the 100" / "Season 1" / "the.100.s01e01.720p.mkv")
+
+    def plan():
+        m, t = scan.scan_movies(movies), scan.scan_tv(tv)
+        df_m, df_t = pd.DataFrame(m), pd.DataFrame(t)
+        fixes = wizard._catalog_results(df_m, df_t, tv, [], interactive=False)
+        return excel.plan_renames(df_m, movies, df_t, tv, NamingScheme(), fixes)
+
+    first = plan()
+    assert not first.skipped
+    assert not execute(first, tmp_path / "j.jsonl").failed
+    assert sorted(p.name for p in movies.iterdir()) == sorted([
+        "Spider-Man (2002) [1080p]", "MASH (1970) [1080p]", "Face-Off (1997) [1080p]",
+        "Mission Impossible - Fallout (2018) [1080p]", "Rocky II (1979) [1080p]",
+        "Dune Part Two (2024) [1080p]", "WALL-E (2008) [1080p]",
+        "The Matrix (1999) [1080p]", "REC (2007) [1080p]", "The Thing (2011)"])
+    assert sorted(p.name for p in tv.iterdir()) == ["Breaking Bad (2008)",
+                                                    "The 100 (2014)"]
+    assert [str(o.src) for o in plan().ops] == []
 
 
 def test_doctor_validates_and_repairs_corrupted_catalog(tmp_path, monkeypatch):

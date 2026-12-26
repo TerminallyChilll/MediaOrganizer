@@ -272,11 +272,24 @@ def _safe_int_year(val) -> int | None:
         return None
 
 
+def _fix_for(results: dict, *key: str) -> dict | None:
+    """The title correction for one row, or None.
+
+    The catalog knows which library, and for a file which folder, a name came
+    from, and keys its answers that way: "movie.mkv" in two folders is two
+    different films. The LLM only ever sees bare names, so fall back to that.
+    """
+    return results.get(key) or results.get(key[-1])
+
+
 def _parsed_from_llm(llm_r: dict, fallback: ParsedName) -> ParsedName:
     p = ParsedName(**{**fallback.__dict__})
     p.title = llm_r.get('title') or p.title
     if llm_r.get('year'):
         p.year = _safe_int_year(llm_r['year'])
+    if 'part' in llm_r:
+        # The catalog title already says "Part 2"; do not add "pt2" after it.
+        p.part = llm_r['part']
     # The prompt asks for quality and _parse_llm_response returns it, but it
     # used to be dropped here — so on a name guessit could not read at all,
     # the LLM's resolution was thrown away and the new name had no [1080p].
@@ -382,8 +395,10 @@ def _plan_movie_files(row, folder_path: Path, scheme: NamingScheme,
                 new_file += ext
         else:
             pf = parse_name(vf, kind_hint="movie", custom_patterns=custom_patterns)
-            if vf in llm_results:
-                pf = _parsed_from_llm(llm_results[vf], pf)
+            fix = _fix_for(llm_results, "movie",
+                           _clean(row.get('Folder Name')), vf)
+            if fix:
+                pf = _parsed_from_llm(fix, pf)
             if get_val(row, 'Title Fixed', ''):
                 pf.title = get_val(row, 'Title Fixed', '')
             # Honor Fixed-column overrides on file-level parses too, so Year
@@ -454,8 +469,9 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
             # "300 (2006) [1080p].mkv" grew a new "() [1080p]" every run.
             p = parse_name(old_folder, kind_hint="movie",
                            custom_patterns=custom_patterns)
-            if old_folder in llm_results:
-                p = _parsed_from_llm(llm_results[old_folder], p)
+            fix = _fix_for(llm_results, "movie", old_folder)
+            if fix:
+                p = _parsed_from_llm(fix, p)
             if get_val(row, 'Title Fixed', ''):
                 p.title = get_val(row, 'Title Fixed', '')
             if get_val(row, 'Year Fixed', ''):
@@ -515,9 +531,10 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
             show_path = tv_path if show_is_root else tv_path / show_folder
 
             p_show = parse_name(Path(tv_path).name if show_is_root else show_name,
-                                custom_patterns=custom_patterns)
-            if show_folder in llm_results:
-                p_show = _parsed_from_llm(llm_results[show_folder], p_show)
+                                kind_hint="show", custom_patterns=custom_patterns)
+            fix = _fix_for(llm_results, "tv", show_folder)
+            if fix:
+                p_show = _parsed_from_llm(fix, p_show)
             title_fixed = _first_non_empty(show_eps, 'Title Fixed')
             if title_fixed:
                 p_show.title = title_fixed
@@ -541,6 +558,12 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
                     continue
                 season_num = int(season_num)
                 season_year = _first_non_empty(season_eps, 'Season Year')
+                if not season_year and p_show.year and scheme.tv_parent_include_year:
+                    # The show folder is about to gain this year, and the next
+                    # scan will read it back for every season without one of
+                    # its own. Use it now, or each season folder gets renamed
+                    # again on the second run.
+                    season_year = str(p_show.year)
 
                 for _, episode in season_eps.iterrows():
                     rel = _clean(episode.get('Episode File'))
@@ -552,8 +575,9 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
 
                     pe = parse_name(base, kind_hint="episode",
                                     custom_patterns=custom_patterns)
-                    if base in llm_results:
-                        pe = _parsed_from_llm(llm_results[base], pe)
+                    fix = _fix_for(llm_results, "tv", show_folder, base)
+                    if fix:
+                        pe = _parsed_from_llm(fix, pe)
                     pe.title = p_show.title if not show_is_season else (pe.title or Path(tv_path).name)
                     s, e = extract_season_episode(base)
                     pe.season = s if s is not None else season_num
