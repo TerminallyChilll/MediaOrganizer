@@ -410,8 +410,10 @@ renaming-engine prompt appears during `[1]` and `[4]`.
 |---|---|
 | `OLLAMA_URL` | Ollama endpoint, default `http://localhost:11434` |
 | `OLLAMA_MODEL` | Preselects a model instead of choosing from the list |
-| `OPENAI_API_KEY` | OpenAI (`gpt-4o-mini`) |
-| `GEMINI_API_KEY` | Google Gemini (`gemini-2.0-flash`) |
+| `OPENAI_API_KEY` | OpenAI |
+| `GEMINI_API_KEY` | Google Gemini |
+| `OPENAI_MODEL` | OpenAI model, default `gpt-6-luna` |
+| `GEMINI_MODEL` | Gemini model, default `gemini-3.6-flash` |
 
 The environment takes precedence over a saved key, which is what makes the
 Docker services work — `docker-compose.yml` passes all of these through. A

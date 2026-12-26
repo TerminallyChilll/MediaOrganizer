@@ -18,6 +18,15 @@ ENV_KEYS = {
     'ollama_model': 'OLLAMA_MODEL',
 }
 
+# Cloud models get retired, after which every request fails. Both can be
+# overridden from the environment so that does not need a code change.
+def gemini_model():
+    return (os.environ.get('GEMINI_MODEL') or '').strip() or "gemini-3.6-flash"
+
+
+def openai_model():
+    return (os.environ.get('OPENAI_MODEL') or '').strip() or "gpt-6-luna"
+
 # ─── Config Caching ──────────────────────────────────────────────────
 
 def llm_config_path():
@@ -156,26 +165,19 @@ def _make_request(url, data, headers, timeout=60, retries=3):
     raise last_err or Exception("Request failed after retries")
 
 
-def call_gemini(filenames, api_key, model="gemini-2.0-flash"):
+def call_gemini(filenames, api_key, model=None):
     """Call Google Gemini API."""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    
-    # Using JSON mode if supported (Gemini 1.5+)
-    is_json_mode = "1.5" in model or "2.0" in model
-    
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{model or gemini_model()}:generateContent")
+    # No temperature or token limit: Gemini 3 advises against the first, and
+    # its thinking counts towards the second, which could cut the answer off.
     data = {
         "contents": [{"parts": [{"text": build_prompt(filenames)}]}],
-        "generationConfig": {
-            "temperature": 0.1, 
-            "maxOutputTokens": 8192,
-        }
+        "generationConfig": {"responseMimeType": "application/json"},
     }
-    
-    if is_json_mode:
-        data["generationConfig"]["responseMimeType"] = "application/json" # type: ignore
-        
-    headers = {"Content-Type": "application/json"}
-    
+    # In a header rather than the URL, where it could end up in a proxy log.
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+
     resp = _make_request(url, data, headers, timeout=120)
     try:
         text = resp['candidates'][0]['content']['parts'][0]['text']
@@ -184,17 +186,15 @@ def call_gemini(filenames, api_key, model="gemini-2.0-flash"):
         raise Exception(f"Gemini API format error: {e}")
 
 
-def call_openai(filenames, api_key, model="gpt-4o-mini"):
+def call_openai(filenames, api_key, model=None):
     """Call OpenAI API."""
     url = "https://api.openai.com/v1/chat/completions"
     data = {
-        "model": model,
+        "model": model or openai_model(),
         "messages": [
-            {"role": "system", "content": "You are a media filename parser. Return only valid JSON."},
+            {"role": "system", "content": "You are a media filename parser. Return only valid JSON: an object with one key, \"results\", holding the array."},
             {"role": "user", "content": build_prompt(filenames)}
         ],
-        "temperature": 0.1,
-        "max_tokens": 8192,
         "response_format": {"type": "json_object"}
     }
     headers = {
@@ -346,9 +346,9 @@ def clean_titles_with_llm(filenames, provider, api_key=None, model=None, ollama_
         
         try:
             if provider == 'gemini':
-                results = call_gemini(batch, api_key, model or "gemini-2.0-flash")
+                results = call_gemini(batch, api_key, model)
             elif provider == 'openai':
-                results = call_openai(batch, api_key, model or "gpt-4o-mini")
+                results = call_openai(batch, api_key, model)
             elif provider == 'ollama':
                 results = call_ollama(batch, model or "llama3", base_url=ollama_url or "http://localhost:11434")
             else:
