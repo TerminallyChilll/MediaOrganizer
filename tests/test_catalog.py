@@ -31,6 +31,8 @@ tt9990001\t5.0\t10
 tt9990002\t6.5\t5000
 tt9990003\t7.0\t5000
 tt0133094\t6.0\t500
+tt0378194\t8.0\t800000
+tt0083658\t8.1\t800000
 tt0145487\t7.4\t900000
 tt0066026\t7.4\t80000
 tt0079817\t7.3\t240000
@@ -63,6 +65,8 @@ tt15239678\tmovie\tDune: Part Two\tDune: Part Two\t0\t2024\t\\N\t166\tAction
 tt4912910\tmovie\tMission: Impossible - Fallout\tMission: Impossible - Fallout\t0\t2018\t\\N\t147\tAction
 tt0119094\tmovie\tFace/Off\tFace/Off\t0\t1997\t\\N\t138\tAction
 tt2661044\ttvSeries\tThe 100\tThe 100\t0\t2014\t2020\t43\tDrama
+tt0378194\tmovie\tKill Bill: Vol. 2\tKill Bill: Vol. 2\t0\t2004\t\\N\t137\tAction
+tt0083658\tmovie\tBlade Runner\tBlade Runner\t0\t1982\t\\N\t117\tSci-Fi
 tt9990001\tmovie\tToo Few Votes\tToo Few Votes\t0\t2020\t\\N\t90\tDrama
 tt9990002\tmovie\tAdult Film\tAdult Film\t1\t2020\t\\N\t90\tAdult
 tt9990003\tshort\tSome Short\tSome Short\t0\t2020\t\\N\t15\tShort
@@ -110,14 +114,14 @@ def test_normalize_title_handles_punctuation_accents_and_apostrophes():
 def test_build_catalog_filters_and_deduplicates(sample_catalog):
     stats = catalog.catalog_stats(sample_catalog)
     assert stats is not None
-    # 16 distinct movies, plus an original-title alias for Amélie and M*A*S*H.
-    assert stats["movie_count"] == 18
+    # 18 distinct movies, plus an original-title alias for Amélie and M*A*S*H.
+    assert stats["movie_count"] == 20
     assert stats["tv_count"] == 4
-    assert stats["total"] == 22
+    assert stats["total"] == 24
 
     # Doctor count matches catalog_stats()['total'] exactly.
     doc_status, doc_msg = doctor.check_catalog()
-    assert doc_status == "OK" and "22 title entries" in doc_msg
+    assert doc_status == "OK" and "24 title entries" in doc_msg
 
     # Low votes, adult titles, and shorts must be excluded.
     assert catalog.lookup_title("Too Few Votes") is None
@@ -275,6 +279,8 @@ def _fix(name, year=None, **kw):
     ("01 - Inception (2010).mkv", "Inception"),
     ("grp-mission.impossible.fallout.2018.mkv", "Mission: Impossible - Fallout"),
     ("wall-e.2008.mkv", "WALL-E"),
+    ("Kill.Bill.Vol.2.2004.1080p.mkv", "Kill Bill: Vol. 2"),
+    ("Kill.Bill.Volume.2.2004.mkv", "Kill Bill: Vol. 2"),
     ("dune pt2 2024.mkv", "Dune: Part Two"),
     ("Inception The Final Cut (2010).mkv", "Inception"),
 ])
@@ -422,7 +428,10 @@ def test_catalog_renames_settle_after_one_pass(sample_catalog, tmp_path, monkeyp
     for name in ["spiderman.2002.1080p", "MASH.1970.1080p", "face.off.1997.1080p",
                  "Mission Impossible - Fallout (2018) [1080p]", "rocky.2.1979.1080p",
                  "Dune.Part.Two.2024.1080p", "wall-e.2008.1080p",
-                 "Matrix, The (1999) [1080p]", "[REC].2007.1080p"]:
+                 "Matrix, The (1999) [1080p]", "[REC].2007.1080p",
+                 "Kill.Bill.Vol.2.2004.1080p", "Blade.Runner.1982.1080p",
+                 "Blade.Runner.The.Final.Cut.1982.1080p",
+                 "Inception.Special.Collector.Cut.2010.1080p"]:
         touch(movies / name / f"{name}.mkv")
     touch(movies / "The Thing (2011)" / "thing.mkv")
     touch(tv / "breaking bad" / "Season 1" / "breaking.bad.s01e01.720p.mkv")
@@ -441,6 +450,9 @@ def test_catalog_renames_settle_after_one_pass(sample_catalog, tmp_path, monkeyp
         "Spider-Man (2002) [1080p]", "MASH (1970) [1080p]", "Face-Off (1997) [1080p]",
         "Mission Impossible - Fallout (2018) [1080p]", "Rocky II (1979) [1080p]",
         "Dune Part Two (2024) [1080p]", "WALL-E (2008) [1080p]",
+        "Kill Bill Vol. 2 (2004) [1080p]", "Blade Runner (1982) [1080p]",
+        "Blade Runner (1982) {Final Cut} [1080p]",
+        "Inception (2010) {Collector} [1080p]",
         "The Matrix (1999) [1080p]", "REC (2007) [1080p]", "The Thing (2011)"])
     assert sorted(p.name for p in tv.iterdir()) == ["Breaking Bad (2008)",
                                                     "The 100 (2014)"]

@@ -23,7 +23,8 @@ from .execute import (execute, journal_path, last_run_ops, list_runs,
 from .parse import (COMPANION_EXTS, VIDEO_EXTS, companion_tail,
                     custom_patterns_path, is_media_file, load_custom_patterns,
                     parse_name, pre_clean, save_custom_patterns)
-from .plan import (NamingScheme, Op, Plan, check_collisions, find_show_roots,
+from .plan import (NamingScheme, Op, Plan, check_collisions,
+                   extract_season_episode, find_show_roots,
                    plan_loose_movies, plan_season_structure, sanitize,
                    SEASON_FOLDER_PATTERN)
 
@@ -925,7 +926,11 @@ def _report_misfiled(movies_rows, tv_rows, patterns) -> None:
             vf = vf.strip()
             if not vf:
                 continue
-            if parse_name(vf, custom_patterns=patterns).kind == 'episode':
+            # Not guessit's verdict alone: it takes the number in "Fahrenheit
+            # 451" for an episode, and "The Final Cut" for a finale.
+            if (extract_season_episode(vf)[0] is not None
+                    or parse_name(vf, kind_hint="episode",
+                                  custom_patterns=patterns).date is not None):
                 misfiled_tv.append(f"{row.get('Folder Name', '?')}/{vf}")
     for row in tv_rows:
         rel = str(row.get('Episode File') or '')

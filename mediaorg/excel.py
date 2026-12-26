@@ -313,6 +313,8 @@ def _parsed_from_llm(llm_r: dict, fallback: ParsedName) -> ParsedName:
     if 'part' in llm_r:
         # The catalog title already says "Part 2"; do not add "pt2" after it.
         p.part = llm_r['part']
+    # Keeps two cuts of one film from being given the same name.
+    p.edition = p.edition or llm_r.get('edition')
     # The prompt asks for quality and _parse_llm_response returns it, but it
     # used to be dropped here — so on a name guessit could not read at all,
     # the LLM's resolution was thrown away and the new name had no [1080p].

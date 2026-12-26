@@ -237,6 +237,39 @@ def _guess_show_folder(cleaned: str):
     return g
 
 
+_EDITION_WORDS = frozenset(
+    "extended unrated uncut directors director's director cut collectors "
+    "collector's collector special edition theatrical remastered restored imax "
+    "criterion anniversary ultimate final redux limited".split())
+_BRACED = re.compile(r'\{([^{}]+)\}')
+_FINAL_CUT = re.compile(r'(?<![^\W_])final[\s._-]+cut(?![^\W_])', re.IGNORECASE)
+
+
+def edition_in(words: list[str]) -> str | None:
+    """The edition named by `words`, ignoring any that do not describe one."""
+    kept = [w for w in words if w.lower() in _EDITION_WORDS]
+    return " ".join(w.capitalize() for w in kept) or None
+
+
+def _edition(g, cleaned: str) -> str | None:
+    """The edition, including two guessit misses.
+
+    Our own "{Special Collector Cut}" tag has to be read back exactly as
+    written or the next run renames the file again, and guessit takes "Final
+    Cut" for an episode called "Final".
+    """
+    for tag in _BRACED.findall(cleaned):
+        if all(w.lower() in _EDITION_WORDS for w in tag.split()):
+            return tag
+    found = g.get('edition')
+    if found:
+        return str(found[0] if isinstance(found, list) else found)
+    years = _span(g, 'year')
+    if years and _FINAL_CUT.search(cleaned, years[-1][1]):
+        return "Final Cut"
+    return None
+
+
 def _span(g, key):
     """(start, end) of each match guessit made for `key`, in name order."""
     matches = getattr(g, 'matches', None) or {}
@@ -280,6 +313,14 @@ def _full_title(g, cleaned: str, title: str) -> tuple[str, bool]:
                 break
             title = f"{title} - {text}"
             end = alt_end
+
+    # A volume is always part of the title: nothing else in a built name would
+    # carry it, and "Kill Bill Vol. 1" and "Vol. 2" both became "Kill Bill".
+    volume_spans = _span(g, 'volume')
+    if len(volume_spans) == 1 and (stop is None or volume_spans[0][0] < stop):
+        words = re.sub(r'[\s._]+', ' ', cleaned[end:volume_spans[0][1]]).strip(' -([')
+        if re.fullmatch(r'vol(?:ume)?\.? ?\w+', words, re.IGNORECASE):
+            return f"{title} {words}", False
 
     part_spans = _span(g, 'part')
     if len(part_spans) == 1 and stop is not None and part_spans[0][0] < stop:
@@ -354,7 +395,7 @@ def parse_name(name: str, kind_hint: str | None = None,
             title = _strip_video_ext(cleaned).strip()
             source = "raw"
 
-    edition = _first('edition')
+    edition = _edition(g, cleaned)
     # Explicit None check: `part or cd` would discard a legitimate part 0.
     part = _first('part')
     if part is None:
@@ -382,6 +423,11 @@ def parse_name(name: str, kind_hint: str | None = None,
                 and rg_ep_str.strip() == episode_title[:-len(rg_str) - 1].strip()):
             episode_title = rg_ep_str
 
+    kind = "episode" if is_show_folder else g.get('type', 'unknown')
+    if (kind == "episode" and kind_hint is None and year is not None
+            and g.get('season') is None and not episodes and not g.get('date')):
+        kind = "movie"    # called an episode over a word like "Final"
+
     screen_size = _first('screen_size')
     date_val = _first('date')
 
@@ -393,9 +439,9 @@ def parse_name(name: str, kind_hint: str | None = None,
         quality=str(screen_size) if screen_size is not None else None,
         date=date_val,
         episode_title=str(episode_title) if episode_title is not None else None,
-        kind="episode" if is_show_folder else g.get('type', 'unknown'),
+        kind=kind,
         source=source,
-        edition=str(edition) if edition else None,
+        edition=edition,
         part=part,
     )
     if not use_catalog:

@@ -109,6 +109,7 @@ class CatalogMatch:
     votes: int
     match_type: str     # "exact" | "year_fuzzy" | "unambiguous" | "ambiguous"
                         # | "loose" | "prefix" | "suffix" | "typo"
+    edition: str | None = None   # "Final Cut", when that was cut off the title
 
 
 def catalog_path(folder: Path | str | None = None) -> Path:
@@ -361,7 +362,10 @@ def _find_without_junk_tail(conn: sqlite3.Connection, title: str,
     Everything dropped must be a known release word. That is what stops "It
     Comes at Night" (2017) being cut down to "It" (2017).
     """
+    from .parse import edition_in
+
     words = normalize_title(title).split()
+    every_word = list(words)
     dropped = False
     # "the" goes too once something after it has: "Blade Runner The Final Cut".
     while len(words) > 1 and (_is_junk_tail_word(words[-1])
@@ -372,7 +376,8 @@ def _find_without_junk_tail(conn: sqlite3.Connection, title: str,
             _rows(conn, "norm_title", " ".join(words), kind), year)
         if match is not None and match.match_type != "ambiguous":
             return CatalogMatch(match.title, match.year, match.kind,
-                                match.votes, "prefix")
+                                match.votes, "prefix",
+                                edition_in(every_word[len(words):]))
     return None
 
 
@@ -546,6 +551,7 @@ def refine_parsed(parsed, kind_hint: str | None = None,
     if parsed.source == "raw" or match.match_type == "prefix":
         parsed.title = file_title(match.title)
         parsed.year = parsed.year or match.year
+        parsed.edition = parsed.edition or match.edition
         parsed.source = "catalog"
     elif (parsed.year is None
           and match.year is not None
@@ -583,6 +589,8 @@ def _fix(match: CatalogMatch, *, uses_part: bool = False) -> dict:
            "year": str(match.year) if match.year else ""}
     if uses_part:
         fix["part"] = None
+    if match.edition:
+        fix["edition"] = match.edition
     return fix
 
 

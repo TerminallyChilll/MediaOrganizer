@@ -222,6 +222,10 @@ def test_hyphenated_episode_titles_are_not_truncated():
     ("Dune Part Two (2024).mkv", "Dune Part Two"),
     ("Harry.Potter.and.the.Deathly.Hallows.Part.1.2010.1080p.mkv",
      "Harry Potter and the Deathly Hallows Part 1"),
+    ("Kill.Bill.Vol.2.2004.1080p.BluRay.mkv", "Kill Bill Vol 2"),
+    ("Kill.Bill.Volume.2.2004.mkv", "Kill Bill Volume 2"),
+    ("Kill Bill Vol. 2 (2004).mkv", "Kill Bill Vol 2"),
+    ("Kill.Bill.Vol.1.mkv", "Kill Bill Vol 1"),
 ])
 def test_subtitles_and_part_numbers_stay_in_the_title(name, title):
     """guessit files these separately, and they used to be thrown away: all
@@ -254,3 +258,17 @@ def test_changing_a_result_does_not_affect_the_next_parse():
 @pytest.mark.parametrize("name", ["The Office UK", "The Office (UK)"])
 def test_british_shows_are_tagged_uk_and_stay_that_way(name):
     assert parse_name(name, kind_hint="show").title == "The Office (UK)"
+
+
+@pytest.mark.parametrize("name,edition", [
+    ("Blade.Runner.1982.The.Final.Cut.1080p.BluRay.mkv", "Final Cut"),
+    ("Blade Runner (1982) {Final Cut} [1080p].mkv", "Final Cut"),
+    ("Inception (2010) {Special Collector Cut} [1080p].mkv",
+     "Special Collector Cut"),
+    ("The.Final.Cut.2004.1080p.mkv", None),       # a film by that name
+    ("Alien (1979) {imdb-tt0078748}.mkv", None),
+])
+def test_editions(name, edition):
+    p = parse_name(name, kind_hint="movie")
+    assert p.edition == edition
+    assert parse_name(name).kind == "movie"

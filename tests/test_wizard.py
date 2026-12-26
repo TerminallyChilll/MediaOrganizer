@@ -1765,3 +1765,14 @@ def test_doctor_check_configs_does_not_import_wizard(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "mediaorg.wizard", None)
     results = doctor.check_configs()
     assert results[0][0] == "OK"
+
+
+def test_numbers_and_final_cuts_are_not_reported_as_episodes(capsys):
+    rows = [{"Folder Name": "f", "Video Files": " | ".join([
+        "Blade.Runner.1982.The.Final.Cut.1080p.BluRay.mkv",
+        "Fahrenheit 451 (2018).mkv", "Blade Runner 2049 (2017).mkv"])}]
+    wizard._report_misfiled(rows, [], [])
+    assert "look like TV episodes" not in capsys.readouterr().out.replace("\n", " ")
+    wizard._report_misfiled(
+        [{"Folder Name": "f", "Video Files": "Show.S01E02.mkv"}], [], [])
+    assert "Show.S01E02.mkv" in capsys.readouterr().out
