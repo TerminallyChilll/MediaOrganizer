@@ -41,7 +41,7 @@ DEFAULT_MIN_MOVIE_VOTES = 100
 DEFAULT_MIN_TV_VOTES = 50
 DEFAULT_MIN_EXTRA_VOTES = 500
 SUGGEST_MIN_VOTES = 1000   # never propose an obscure title as a spelling fix
-SCHEMA_VERSION = 2         # stored in PRAGMA user_version; bump on any change
+SCHEMA_VERSION = 3         # stored in PRAGMA user_version; bump on any change
 DOWNLOAD_TIMEOUT = 120
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024  # ceiling for downloads, not local files
 
@@ -883,7 +883,10 @@ def build_catalog(
             if original_title and original_title != r"\N":
                 norm_orig = normalize_title(original_title)
                 if norm_orig and norm_orig != norm_primary:
-                    batch.append((norm_orig, kind, year_val, primary_title,
+                    # Under its own spelling, not IMDb's main title: a file
+                    # named "Robinson Crusoe (2016)" must not turn into "The
+                    # Wild Life", which its owner may not recognise.
+                    batch.append((norm_orig, kind, year_val, original_title,
                                   num_votes, 1, loose_key(norm_orig)))
 
             if len(batch) >= 10000:

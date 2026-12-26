@@ -182,10 +182,11 @@ def test_build_catalog_refuses_empty_build_and_verifies_sha256(sample_catalog, t
 
 
 def test_original_title_alias_and_fuzzy_year(sample_catalog):
-    # Matched via French originalTitle, returns primaryTitle "Amélie".
+    # Matched via the French originalTitle, which is kept: only its spelling
+    # is corrected, never swapped for the primaryTitle "Amélie".
     m = catalog.lookup_title("Le Fabuleux Destin d'Amelie Poulain", 2001)
     assert m is not None
-    assert m.title == "Amélie"
+    assert m.title == "Le Fabuleux Destin d'Amélie Poulain"
     assert m.year == 2001
 
     # +-1 year festival vs wide release tolerance.
@@ -267,7 +268,7 @@ def _fix(name, year=None, **kw):
 @pytest.mark.parametrize("name,title", [
     ("spiderman.2002.1080p.mkv", "Spider-Man"),
     ("Spider Man (2002).mkv", "Spider-Man"),
-    ("MASH.1970.mkv", "M*A*S*H"),
+    ("MASH.1970.mkv", "MASH"),
     ("Matrix, The (1999).mkv", "The Matrix"),
     ("matrix.1999.mkv", "The Matrix"),
     ("Rocky.2.1979.mkv", "Rocky II"),

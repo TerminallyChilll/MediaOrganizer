@@ -458,6 +458,8 @@ It would rather leave a name alone than guess:
 - Misspellings are listed for you to accept, all or by number. Unattended runs
   list them and change nothing.
 - Movies are only matched to movies, and shows to shows.
+- A film with two titles keeps the one you have: *Robinson Crusoe* (2016) does
+  not become *The Wild Life*, IMDb's main title for it.
 - Anything not in the list keeps the name guessit worked out. Your `… Fixed`
   columns still win over everything.
 
