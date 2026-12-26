@@ -1268,13 +1268,13 @@ def test_a_thread_that_cannot_start_leaves_the_module_usable(repos, monkeypatch)
     def refuse(self):
         raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(threading.Thread, "start", refuse)
-    update.begin_background_check()
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", refuse)
+        update.begin_background_check()
 
-    started = time.monotonic()
-    assert update.wait_for_cache(5) is None
-    assert time.monotonic() - started < 1      # not the full timeout
-    monkeypatch.undo()
+        started = time.monotonic()
+        assert update.wait_for_cache(5) is None
+        assert time.monotonic() - started < 1      # not the full timeout
 
     update.begin_background_check()            # and a later attempt still works
     assert update.wait_for_check(30) is not None

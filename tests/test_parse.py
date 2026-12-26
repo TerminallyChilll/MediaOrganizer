@@ -224,7 +224,7 @@ def test_hyphenated_episode_titles_are_not_truncated():
      "Harry Potter and the Deathly Hallows Part 1"),
     ("Kill.Bill.Vol.2.2004.1080p.BluRay.mkv", "Kill Bill Vol 2"),
     ("Kill.Bill.Volume.2.2004.mkv", "Kill Bill Volume 2"),
-    ("Kill Bill Vol. 2 (2004).mkv", "Kill Bill Vol 2"),
+    ("Kill Bill Vol. 2 (2004).mkv", "Kill Bill Vol. 2"),
     ("Kill.Bill.Vol.1.mkv", "Kill Bill Vol 1"),
 ])
 def test_subtitles_and_part_numbers_stay_in_the_title(name, title):

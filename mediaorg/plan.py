@@ -868,7 +868,11 @@ _MOVIE_SUPPORT_DIRS = re.compile(
 )
 _SUPPORT_VIDEO_NAME = re.compile(
     r'^(?:sample[.\s_-]+|interview[.\s_-]+with[.\s_-]+(?:the[.\s_-]+)?(?:cast|crew|director|producer|writer|filmmaker|composer|editor|creator|author|star)s?\b)'
-    r'|(?:^|[.\s_-])(?:samples?|trailers?|teasers?|featurettes?|bonus'
+    # A site's own advert, also after an earlier run called it a movie.
+    r'|^(?:www\.)?[\w-]+\.(?:com|org|net|to|mx|cc|ag)$'
+    r'|^(?:www[ .])?(?:rarbg|yts|yify|ettv|eztv)[ ._-](?:com|org|to|mx|ag|re)\b.*$'
+    r'|(?:^|[.\s_-])(?:samples?|trailers?|teasers?|featurettes?'
+    r'|bonus(?:[ ._-]?(?:discs?|features?|materials?))?'
     r'|previews?|proof|interviews?'
     r'|deleted[ ._-]?scenes?|behind[ ._-]?the[ ._-]?scenes?)'
     r'(?:[.\s_-]?\d{1,2})?'
@@ -910,6 +914,14 @@ def _is_movie_wrapper_dir(directory: Path, child_dirs: list[Path],
         v for v in loose_videos if not _SUPPORT_VIDEO_NAME.search(v.stem)
     ]
     parsed = [parse_name(v.name, kind_hint="movie") for v in feature_videos]
+    # "The Martian (2015)" with The.Martian.2015.mkv in it is that film's own
+    # folder, whatever else is lying around. Splitting it up put the film and
+    # its artwork in a second folder of the same name inside the first.
+    # The catalog would read "Madagascar Trilogy" as the first of the three.
+    own = parse_name(directory.name, kind_hint="movie", use_catalog=False)
+    if own.year and any(p.year == own.year and norm(p.title).casefold()
+                        == norm(own.title).casefold() for p in parsed):
+        return False
     titles = {norm(p.title).casefold() for p in parsed}
     titles.discard('')
     years = {p.year for p in parsed if p.year}
@@ -1071,8 +1083,9 @@ def episode_code(p: ParsedName) -> str:
     if not p.episodes:
         return f"S{season:02d}"
     code = f"S{season:02d}E{p.episodes[0]:02d}"
-    for e in p.episodes[1:]:
-        code += f"-E{e:02d}"
+    for before, e in zip(p.episodes, p.episodes[1:]):
+        # "E05-E09" would be read back as everything from 5 to 9.
+        code += f"-E{e:02d}" if e == before + 1 else f"E{e:02d}"
     return code
 
 

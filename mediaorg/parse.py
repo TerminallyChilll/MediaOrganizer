@@ -268,7 +268,8 @@ def _guess_show_folder(cleaned: str):
 _EDITION_WORDS = frozenset(
     "extended unrated uncut directors director's director cut collectors "
     "collector's collector special edition theatrical remastered restored imax "
-    "criterion anniversary ultimate final redux limited".split())
+    "criterion anniversary ultimate final redux limited "
+    "festival definitive deluxe alternative uncensored fan".split())
 _BRACED = re.compile(r'\{([^{}]+)\}')
 _FINAL_CUT = re.compile(r'(?<![^\W_])final[\s._-]+cut(?![^\W_])', re.IGNORECASE)
 
@@ -296,6 +297,63 @@ def _edition(g, cleaned: str) -> str | None:
     if years and _FINAL_CUT.search(cleaned, years[-1][1]):
         return "Final Cut"
     return None
+
+
+# Names in the form this app writes. guessit can read such a name differently
+# from the one it was built from ("The Darjeeling Limited (2007)" as a limited
+# release of "The Darjeeling"), and then every run renames the file again. The
+# form says exactly where the title is, so take it from there.
+_OWN_TAIL = (r'(?: \{(?P<edition>[^{}]+)\})?(?: pt(?P<part>\d+))?%s'
+             r'(?: \[(?:\d{3,4}[pi]|[48]k)\])?(?: \[[\d.]+ ?GB\])?$')
+_OWN_TITLE = re.compile(
+    r'^(?P<title>.+?) \((?:18|19|20)\d\d\)' + _OWN_TAIL % '', re.IGNORECASE)
+_OWN_EPISODE = re.compile(
+    r'^.+? (?:S\d{2,4}E\d{2,3}(?:-E\d{2,3})*|\d{4}-\d\d-\d\d)'
+    r'(?: - (?P<episode_title>.+?))?' + _OWN_TAIL % r'(?: \(\d{4}\))?',
+    re.IGNORECASE)
+_RELEASE_KEYS = ('source', 'video_codec', 'audio_codec', 'streaming_service',
+                 'website', 'cd')
+
+
+def _own_form(g, cleaned: str, kind_hint: str | None):
+    """The parts of a name already in our own form, or None."""
+    pattern = {'movie': _OWN_TITLE, 'show': _OWN_TITLE,
+               'episode': _OWN_EPISODE}.get(kind_hint)
+    # Release details mean it was never through here, except for the few that
+    # are also ordinary words: "The Girl in the Spiders Web (2019)".
+    if pattern is None or any(
+            cleaned[start:end].strip(' ._-').lower() not in ('web', 'cam', 'ts')
+            or cleaned[end:end + 1].isalnum()       # the "WEB" of "WEBRip"
+            for key in _RELEASE_KEYS for start, end in _span(g, key)):
+        return None
+    m = pattern.match(_strip_video_ext(cleaned))
+    if not m:
+        return None
+    if re.search(r'(?<!\d)\d{3,4}p', m['title'] if pattern is _OWN_TITLE
+                 else m['episode_title'] or '', re.IGNORECASE):
+        return None
+    if pattern is _OWN_TITLE:
+        title = m['title']
+        if (re.search(r'[/\\_]', title)
+                or ('.' in title and ' ' not in title)):
+            return None
+    return m
+
+
+def _limited_in_title(g, cleaned: str) -> str:
+    """" Limited" when guessit took that word of a title for an edition.
+
+    A limited release says so after the year ("Lord.of.War.2005.LIMITED").
+    """
+    title, edition, year = (_span(g, k) for k in ('title', 'edition', 'year'))
+    if not edition or not title or not year:
+        return ''
+    start, end = edition[0]
+    word = cleaned[start:end].strip(' ._-')
+    if (word.lower() == 'limited' and end <= year[-1][0]
+            and not re.search(r'\w', cleaned[title[0][1]:start])):
+        return f' {word}'
+    return ''
 
 
 def _span(g, key):
@@ -391,6 +449,12 @@ def parse_name(name: str, kind_hint: str | None = None,
     part_in_title = False
     if title:
         title, part_in_title = _full_title(g, cleaned, str(title))
+    if (title and year is not None and str(title) == str(year)
+            and cleaned.count(str(year)) == 1):
+        year = None     # one number cannot be both: the show "1923"
+    limited = _limited_in_title(g, cleaned) if title else ''
+    if limited:
+        title = f"{title}{limited}"
 
     # Fold the country back into the title ("The Office (US)") — otherwise
     # re-parsing our own output would strip it and renames never settle.
@@ -423,7 +487,8 @@ def parse_name(name: str, kind_hint: str | None = None,
             title = _strip_video_ext(cleaned).strip()
             source = "raw"
 
-    edition = _edition(g, cleaned)
+    edition = (None if limited and len(_span(g, 'edition')) == 1
+               else _edition(g, cleaned))
     # Explicit None check: `part or cd` would discard a legitimate part 0.
     part = _first('part')
     if part is None:
@@ -450,6 +515,20 @@ def parse_name(name: str, kind_hint: str | None = None,
                 and episode_title.casefold().endswith(f"-{rg_str.casefold()}")
                 and rg_ep_str.strip() == episode_title[:-len(rg_str) - 1].strip()):
             episode_title = rg_ep_str
+    if episode_title is not None:
+        # guessit leaves the dash on "S11E13 - T-R-A-S-H", and the name builder
+        # adds its own, so the title gained one with every run.
+        episode_title = str(episode_title).strip(' -_\u2013\u2014') or None
+
+    own = _own_form(g, cleaned, kind_hint)
+    if own:
+        parts = own.groupdict()
+        if parts.get('title'):
+            title, source = parts['title'], "guessit"
+        if 'episode_title' in parts:
+            episode_title = (parts['episode_title'] or '').strip(' -') or None
+        edition = edition if parts['edition'] else None
+        part = int(parts['part']) if parts['part'] else None
 
     kind = "episode" if is_show_folder else g.get('type', 'unknown')
     if (kind == "episode" and kind_hint is None and year is not None
@@ -458,6 +537,8 @@ def parse_name(name: str, kind_hint: str | None = None,
 
     screen_size = _first('screen_size')
     date_val = _first('date')
+    if _first('season') is not None and episodes:
+        date_val = None     # "S02E21 - 18-5-4" is a title, not May 18, 2004
 
     parsed = ParsedName(
         title=str(title),

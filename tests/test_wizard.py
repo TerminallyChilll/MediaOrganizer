@@ -1915,3 +1915,64 @@ def test_nameless_movies_and_extras_are_left_alone(tmp_path, monkeypatch, capsys
     assert "Heat (1995) [1080p]/heat (1995) [1080p].mkv" in after
     assert "The Interview (2014)/The Interview (2014).mkv" in after
     assert "no title in their name" in capsys.readouterr().out
+
+
+def test_a_second_run_changes_nothing(tmp_path, monkeypatch, capsys):
+    """Names that used to change, or grow, each time the app was run."""
+    tv, movies = tmp_path / "tv", tmp_path / "movies"
+    _make_files(
+        tv, "Married... with Children/Season 11/Married.With.Children.S11E13.T-R-A-S-H.720p.mkv",
+        "The Pitt/Season 2/The Pitt S02E15 -  - 9 00 P M  [1080p].mkv",
+        "1923/Season 1/1923 - S01E08 - Nothing Left to Lose WEBRip-1080p.mkv",
+        "1923/Season 1/1923 S01E08 [1080p] - Nothing Left to Lose WEBRip-1080p-thumb.jpg",
+        # Two copies of one episode: neither can be renamed, nor may its picture.
+        "Black Mirror/Season 4/Black Mirror S04E02 - Arkangel [720p].mkv",
+        "Black Mirror/Season 4/Black.Mirror.S04E02.Arkangel.720p.WEB.mkv",
+        "Black Mirror/Season 4/Black.Mirror.S04E02.Arkangel.720p.WEB-thumb.jpg",
+        "The Mentalist/Season 2/The.Mentalist.S02E21.18-5-4.mkv",
+        "Lost/Season 1/Lost.S01E01.srt", "Lost/Season 1/Lost.S01E01.720p.mkv",
+        "The Wire/Extras/Interviews/The Wire - Season 5 Episode 11 Special - The Last Word.avi")
+    _make_files(
+        movies, "Darjeeling/The.Darjeeling.Limited.2007.avi",
+        "A.Quiet.Place.Part.II.2020.1080p/A.Quiet.Place.Part.II.2020.1080p.mkv",
+        "The Martian (2015) [1080p]/The.Martian.2015.1080p.mkv",
+        "The Martian (2015) [1080p]/The Martian (2015) [1080p]-logo.png",
+        "The Martian (2015) [1080p]/RARBG.com.2015.1080p.mkv",
+        "Madagascar Trilogy/Madagascar.2005.mkv",
+        "Madagascar Trilogy/Madagascar.Escape.2.Africa.2008.mkv",
+        "The Girl in the Spiders Web (2019)/The Girl in the Spiders Web (2019).mkv",
+        "Suntan.2016.FESTIVAL/Suntan.2016.FESTIVAL.mkv")
+    both = ("--movies", str(movies))
+    _full_tv(tv, tmp_path / "1.xlsx", monkeypatch, *both)
+    first = _files(tmp_path / "tv") + _files(movies)
+    names = {Path(f).name for f in first}
+    assert {"Married with Children S11E13 - T-R-A-S-H [720p].mkv",
+            "The Pitt S02E15 - 9 00 P M [1080p].mkv",
+            "1923 S01E08 - Nothing Left to Lose [1080p]-thumb.jpg",
+            "Black.Mirror.S04E02.Arkangel.720p.WEB-thumb.jpg",
+            "The Mentalist S02E21 - 18-5-4.mkv", "Lost S01E01 [720p].srt",
+            "The Wire - Season 5 Episode 11 Special - The Last Word.avi",
+            "The Darjeeling Limited (2007).avi", "RARBG.com.2015.1080p.mkv",
+            "Suntan (2016) {Festival}.mkv"} <= names
+    assert "1923/Season 1/1923 S01E08 - Nothing Left to Lose [1080p].mkv" in first
+    assert "The Martian (2015) [1080p]/The Martian (2015) [1080p]-logo.png" in first
+    for sheet in ("1.xlsx", "2.xlsx"):      # the same spreadsheet, then a new one
+        capsys.readouterr()
+        _full_tv(tv, tmp_path / sheet, monkeypatch, *both)
+        assert _files(tv) + _files(movies) == first
+        assert "FAILED" not in capsys.readouterr().out
+
+
+def test_only_a_seasons_own_year_goes_on_its_folder(tmp_path):
+    from mediaorg import scan
+    _make_files(
+        tmp_path, "Castle/Season 3/Castle.2009.S03E01.mkv",
+        "Heroes/Season 3/Heroes.S03E01.mkv", "Heroes/Season 3/Heroes.S03E02.mkv",
+        "Heroes/Season 3/Heroes.S03E03.1961.mkv",
+        "Real/Season 1/Real.2010.S01E01.mkv", "Real/Season 2/Real.S02E01.2011.mkv")
+    years = {(r["Show Folder"], r["Season"]): r["Season Year"]
+             for r in scan.scan_tv(tmp_path)}
+    assert years == {("Castle", 3): "", ("Heroes", 3): "",
+                     ("Real", 1): 2010, ("Real", 2): 2011}
+    assert all(not k.startswith("_") for r in scan.scan_tv(tmp_path) for k in r)
+    assert all(not k.startswith("_") for r in scan.scan_recursive_tv(tmp_path) for k in r)
