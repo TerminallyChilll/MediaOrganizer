@@ -3,7 +3,9 @@ the LLM configuration. These are the parts a user reaches from the menu, and
 none of them had any coverage before."""
 
 import json
+import os
 import re
+import sys
 
 import pytest
 
@@ -1833,3 +1835,83 @@ def test_a_typed_name_still_renames_an_episode_in_movies(tmp_path):
                         "Folder Fixed": "Lost pilot"}])
     plan = wizard.excel.plan_renames(df, tmp_path, None, None, wizard.NamingScheme())
     assert [op.dst.name for op in plan.ops] == ["Lost pilot"]
+
+
+def _make_files(root, *paths):
+    for rel in paths:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(rel.encode("utf-8", "surrogateescape"))
+
+
+def _files(root):
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*")
+                  if p.is_file())
+
+
+def _full_tv(tv, xlsx, monkeypatch, *extra):
+    monkeypatch.setattr("sys.argv", ["run.py", "--action", "full", "--tv", str(tv),
+                                     "--output", str(xlsx), "--yes", *extra])
+    wizard.main()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a byte-based file system")
+def test_a_name_that_is_not_valid_text_is_repaired(tmp_path, monkeypatch, capsys):
+    tv = tmp_path / "tv"
+    bad = os.fsdecode(b"Dexter/Season 3/Dexter (2006) - S03E06 - S\xed Se Puede (1080p).mkv")
+    _make_files(tv, bad)
+    _full_tv(tv, tmp_path / "x.xlsx", monkeypatch, "--dry-run")
+    assert _files(tv) == [bad]
+    _full_tv(tv, tmp_path / "x.xlsx", monkeypatch)
+    (after,) = _files(tv)
+    assert "S\u00ed Se Puede" in after
+    after.encode("utf-8")
+    capsys.readouterr()
+    _full_tv(tv, tmp_path / "x.xlsx", monkeypatch)      # reads the sheet back
+    assert "Nothing to do (renames)" in capsys.readouterr().out
+    wizard.run_undo(assume_yes=True)
+    assert Path(_files(tv)[0]).name == Path(bad).name
+
+
+def test_season_packs_are_seasons_not_shows(tmp_path, monkeypatch):
+    tv = tmp_path / "tv"
+    _make_files(tv, "The Big Bang Theory/S07.720p.BluRay/the.big.bang.theory.s07e19.720p.mkv",
+          "The Big Bang Theory/S08.720p.BluRay/the.big.bang.theory.s08e01.720p.mkv",
+          "Everybody Loves Raymond (1996)/Season 5 (AMZN WEB-DL)/"
+          "Everybody Loves Raymond S05E03 - The Wallpaper.mkv",
+          "100/The 100 Season 2/The.100.S02E14.HDTV.mp4")
+    wizard.run_scan(None, str(tv), tmp_path / "scan.xlsx", assume_yes=True)
+    wizard.run_rename(None, str(tv), tmp_path / "scan.xlsx", assume_yes=True)
+    names = {Path(f).name for f in _files(tv)}
+    assert names == {
+        "The Big Bang Theory S07E19 [720p].mkv", "The Big Bang Theory S08E01 [720p].mkv",
+        "Everybody Loves Raymond S05E03 - The Wallpaper.mkv", "The 100 S02E14.mp4"}
+    _full_tv(tv, tmp_path / "x.xlsx", monkeypatch)
+    assert "The Big Bang Theory/Season 7/The Big Bang Theory S07E19 [720p].mkv" in _files(tv)
+
+
+def test_subtitles_in_episode_folders_stay_with_their_episode(tmp_path, monkeypatch):
+    tv = tmp_path / "tv"
+    for e in ("S01E07", "S01E08"):
+        rel = f"DAHMER.{e}.WEBRip.x264-ION10"
+        _make_files(tv, f"Dahmer/{rel}.mp4", f"Dahmer/Subs/{rel}/10_Greek.srt",
+              f"Dahmer/Subs/{rel}/2_English.srt")
+    _full_tv(tv, tmp_path / "x.xlsx", monkeypatch)
+    names = [Path(f).name for f in _files(tv)]
+    assert names == [f"Dahmer {e}{rest}" for e in ("S01E07", "S01E08")
+                     for rest in (".10_Greek.srt", ".2_English.srt", ".mp4")]
+
+
+def test_nameless_movies_and_extras_are_left_alone(tmp_path, monkeypatch, capsys):
+    movies = tmp_path / "movies"
+    kept = ["(2009) [720p]/(2009) [720p].mkv", "Heat (1995) [1080p]/Sample.mkv",
+            "Heat (1995) [1080p]/heat.1995.1080p-trailer.mkv",
+            "Alien (1979)/Featurettes/Teaser.mkv", "Alien (1979)/Featurettes/Making.mkv"]
+    _make_files(movies, *kept, "Heat (1995) [1080p]/heat.1995.1080p.mkv",
+          "The Interview (2014)/The.Interview.mkv", "[REC] (2007)/[REC].2007.mkv")
+    _full_run(movies, tmp_path / "x.xlsx", monkeypatch)
+    after = _files(movies)
+    assert set(kept) <= set(after)
+    assert "Heat (1995) [1080p]/heat (1995) [1080p].mkv" in after
+    assert "The Interview (2014)/The Interview (2014).mkv" in after
+    assert "no title in their name" in capsys.readouterr().out

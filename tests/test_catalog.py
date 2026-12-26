@@ -476,3 +476,15 @@ def test_doctor_validates_and_repairs_corrupted_catalog(tmp_path, monkeypatch):
     assert fix_status == "OK"
     assert not db_path.exists()
     assert db_path.with_suffix(".db.bak").exists()
+
+
+def test_a_name_not_in_the_list_does_not_read_the_whole_list(sample_catalog):
+    conn = catalog._get_conn()
+    plans = []
+    conn.set_trace_callback(plans.append)
+    catalog.lookup_title("Nothing Like This Exists", 2001, "movie")
+    conn.set_trace_callback(None)
+    assert plans
+    for sql in plans:
+        steps = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+        assert "titles_kind_year" not in " ".join(steps), steps

@@ -285,7 +285,9 @@ def _rows(conn: sqlite3.Connection, column: str, key: str,
     sql = f"SELECT {_COLUMNS} FROM titles WHERE {column} = ?"
     args: list = [key]
     if kind:
-        sql += " AND kind = ?"
+        # The plus keeps SQLite off the index on kind. It would pick that one
+        # and read every movie, 0.2 seconds for each name not in the list.
+        sql += " AND +kind = ?"
         args.append(kind)
     return conn.execute(sql + " ORDER BY alias, votes DESC", args).fetchall()
 

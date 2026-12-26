@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .parse import (COMPANION_EXTS, VIDEO_EXTS, ParsedName, is_junk_dir,
-                    is_junk_name, is_media_file, parse_name)
+                    is_junk_name, is_media_file, parse_name, repair_text)
 
 
 # --- Unicode / filesystem helpers -------------------------------------------
@@ -117,8 +117,16 @@ _SE_CORE = r'[Ss](\d{1,4})[Ee](\d{1,3})(?!\d)'
 EPISODE_PATTERN = re.compile(
     r'(?:[Ss](\d{1,4})[Ee]\d{1,3}(?!\d)|(?<!\d)(\d{1,2})[xX](\d{1,2})(?!\d))')
 # Pure season folders: "Season 1", "Season.01", "Series 1", "S01", "Season 1 (2024)".
+# Release details may follow: "S07.720p.BluRay", "Season 5 (AMZN WEB-DL)".
+# Unrecognised, such a folder was taken for a show and its episodes were
+# renamed to "S07 720p BluRay S07E19".
 SEASON_FOLDER_PATTERN = re.compile(
-    r'^(?:(?:season|series|saison|staffel)[\s._-]*|s)(\d{1,4})(?:\s*\(\d{4}\))?$',
+    r'^(?:(?:season|series|saison|staffel)[\s._-]*|s)(\d{1,4})'
+    r'(?:\s*\(\d{4}\)'
+    r'|[\s._-]*(?:[(\[][^)\]]*?)?(?<![a-z0-9])'
+    r'(?:(?:19|20)\d\d|\d{3,4}[pi]|[48]k|uhd|hdr\w*|web(?:[ ._-]?(?:dl|rip))?'
+    r'|blu-?ray|b[dr]rip|hdtv|dvd\w*|remux|[xh][ .]?26[45]|hevc|xvid|complete'
+    r'|amzn|nf|dsnp|hmax|proper|repack)(?![a-z0-9]).*)?$',
     re.IGNORECASE,
 )
 # Already-normalized names the organizer must leave untouched (incl. the
@@ -170,6 +178,23 @@ def is_episode_name(name: str, custom_patterns=()) -> bool:
     return bool(_MAYBE_DATE.search(name)) and parse_name(
         name, kind_hint="episode", custom_patterns=custom_patterns
     ).date is not None
+
+
+_NAME_GROUP = re.compile(r'[(\[{]([^)\]}]*)[)\]}]')
+_NOT_A_TITLE = re.compile(r'(?:19|20)\d\d|\d{3,4}[pi]|[48]k|[\d.]+ ?gb', re.IGNORECASE)
+
+
+def has_title(name: str) -> bool:
+    """False for "(2009) [720p].mkv": a name that says nothing about what it is.
+
+    A tag that opens the name can be the title itself, as in "[REC] (2007)".
+    """
+    stem = Path(name).stem if is_media_file(name) else name
+    if re.search(r'[^\W_]', _NAME_GROUP.sub('', stem)):
+        return True
+    first = _NAME_GROUP.match(stem.strip())
+    return bool(first and first.group(1).strip()
+                and not _NOT_A_TITLE.fullmatch(first.group(1).strip()))
 
 
 def _season_of(name: str) -> int | None:
@@ -237,6 +262,10 @@ def folder_has_episodes_or_seasons(path: Path) -> bool:
 # layouts in the wild go about as deep as "Genre/SubGenre/Show"; four levels
 # covers those without walking an entire NAS looking for TV that isn't there.
 SHOW_SEARCH_MAX_DEPTH = 4
+
+SUBTITLE_EXTS = {'.srt', '.sub', '.idx', '.ass', '.ssa', '.vtt'}
+# One folder of subtitles per episode makes this look like a show of its own.
+_SUBTITLE_DIR = re.compile(r'^(?:subs|subtitles?)$', re.IGNORECASE)
 
 
 def _child_dirs(directory: Path) -> list[Path]:
@@ -312,7 +341,8 @@ def find_show_roots(library_root: Path,
             for child in _child_dirs(directory):
                 # Season/specials/episode folders are this directory's own
                 # content, so never treat them as candidate shows.
-                if _is_show_marker_dir(child.name):
+                if (_is_show_marker_dir(child.name)
+                        or _SUBTITLE_DIR.match(child.name.strip())):
                     continue
                 found = collect(child, depth + 1)
                 if own:
@@ -498,7 +528,8 @@ def check_collisions(ops: list[Op], *,
 
 # --- TV season structure planner --------------------------------------------
 
-def _lift_media(source_dir: Path, dest_for, *, include_root: bool) -> list[Op]:
+def _lift_media(source_dir: Path, dest_for, *, include_root: bool,
+                name_for=None) -> list[Op]:
     """Move media files nested below `source_dir` to where `dest_for` says.
 
     ``dest_for(filename, containing_dir)`` returns the directory a file
@@ -516,6 +547,9 @@ def _lift_media(source_dir: Path, dest_for, *, include_root: bool) -> list[Op]:
     .exe would just produce a failed op and a confusing report. OS junk
     (.DS_Store, Thumbs.db) does not count as a leftover — the executor
     quarantines that on its own.
+
+    ``name_for(filename, containing_dir)`` gives the name to use there, for a
+    file whose own name only made sense in the folder it came from.
     """
     ops: list[Op] = []
     media_exts = VIDEO_EXTS | COMPANION_EXTS
@@ -560,7 +594,8 @@ def _lift_media(source_dir: Path, dest_for, *, include_root: bool) -> list[Op]:
             dest = (dest_for(name, current)
                     if is_media_file(name, media_exts) else None)
             if dest is not None and dest != current:
-                ops.append(Op("move", current / name, dest / name))
+                new_name = name_for(name, current) if name_for else name
+                ops.append(Op("move", current / name, dest / new_name))
             elif not is_junk_name(name):
                 staying.append(name)
 
@@ -676,6 +711,39 @@ def plan_season_structure(show_path: Path) -> Plan:
                 cur = cur.parent
         return None if snum is None else show_path / canonical(snum)
 
+    videos_by_code: dict[tuple, set[str]] = {}
+
+    def episode_name(filename: str, containing: Path) -> str:
+        """Name a subtitle after its episode when only its folder did.
+
+        "Subs/Show.S01E07/10_Greek.srt" would arrive in the season folder as
+        "10_Greek.srt", like the Greek subtitle of every other episode.
+        """
+        if (Path(filename).suffix.lower() not in SUBTITLE_EXTS
+                or _season_of(filename) is not None):
+            return filename
+        while containing != show_path and not _SXXEYY.search(containing.name):
+            containing = containing.parent
+        if containing == show_path:
+            return filename
+        if not videos_by_code:
+            for _dir, dirnames, names in os.walk(show_path):
+                dirnames[:] = [d for d in dirnames if not is_junk_dir(d)]
+                for name in names:
+                    if is_media_file(name):
+                        videos_by_code.setdefault(
+                            extract_season_episode(name), set()).add(Path(name).stem)
+        # The video's exact name, so the rename step pairs the two up.
+        stems = videos_by_code.get(extract_season_episode(containing.name), set())
+        owner = next(iter(stems)) if len(stems) == 1 else containing.name
+        new_name = f"{owner}.{filename}"
+        return (new_name if len(os.fsencode(new_name)) <= MAX_COMPONENT_BYTES
+                else filename)
+
+    def lift(source: Path, *, include_root: bool) -> list[Op]:
+        return _lift_media(source, place, include_root=include_root,
+                           name_for=episode_name)
+
     # 1. Merge duplicate season folders into the canonical one FIRST — so
     #    that the flatten step below sees the merged content. Subdirectories
     #    are merged by lifting their media rather than by moving the directory
@@ -690,7 +758,7 @@ def plan_season_structure(show_path: Path) -> Plan:
             extra_path = show_path / extra
             emptied_completely = True
             for child in _child_dirs(extra_path):
-                lifted = _lift_media(child, place, include_root=True)
+                lifted = lift(child, include_root=True)
                 if any(o.kind == "move" for o in lifted):
                     ops.extend(lifted)
                     # `place` only routes what it can identify, so a child
@@ -725,8 +793,7 @@ def plan_season_structure(show_path: Path) -> Plan:
     #    planned the duplicates away, so walking those too produced moves
     #    whose source no longer exists by the time they run.
     for snum in sorted(season_dirs):
-        ops.extend(_lift_media(show_path / canonical(snum), place,
-                               include_root=False))
+        ops.extend(lift(show_path / canonical(snum), include_root=False))
 
     # 3. Deal with loose episode folders. When one actually holds the episode,
     #    put the FILES into the season folder rather than nesting the folder
@@ -739,7 +806,7 @@ def plan_season_structure(show_path: Path) -> Plan:
         target = show_path / canonical(snum)
         for ep_folder in sorted(ep_folders):
             ep_path = show_path / ep_folder
-            lifted = _lift_media(ep_path, place, include_root=True)
+            lifted = lift(ep_path, include_root=True)
             if any(o.kind == "move" for o in lifted):
                 ops.extend(lifted)
             else:
@@ -761,9 +828,10 @@ def plan_season_structure(show_path: Path) -> Plan:
         # root dismantled every real show below it.
         if (folder in handled
                 or SPECIALS_FOLDER_PATTERN.match(folder.strip())
-                or has_season_structure(child)):
+                or (has_season_structure(child)
+                    and not _SUBTITLE_DIR.match(folder.strip()))):
             continue
-        lifted = _lift_media(child, place, include_root=True)
+        lifted = lift(child, include_root=True)
         # Only act when there is an episode to lift. Otherwise this is a
         # folder we have no business touching, and the trailing rmdirs would
         # be us tidying away empty directories nobody asked us to remove.
@@ -984,7 +1052,7 @@ def sanitize(name: str, *, fallback: str = FALLBACK_NAME) -> str:
     Never returns an empty string: doing so turned a movie file into a bare
     ".mkv" (a hidden file with no stem) whenever the title was stripped away.
     """
-    s = _INVISIBLE.sub('', _FS_UNSAFE.sub('', norm(name)))
+    s = _INVISIBLE.sub('', _FS_UNSAFE.sub('', norm(repair_text(name))))
     # Leading dots hide the file on Unix; trailing dots/spaces are illegal on
     # Windows and get silently dropped by the API otherwise.
     s = s.strip().strip('.').strip()

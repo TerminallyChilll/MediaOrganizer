@@ -1018,3 +1018,14 @@ def test_dir_has_video_continues_past_unreadable_sibling_subdir(tmp_path, monkey
 
     monkeypatch.setattr(os, "scandir", partial_scandir)
     assert plan_mod._dir_has_video(root) is True
+
+
+@pytest.mark.parametrize("name,season", [
+    ("S07.720p.BluRay", 7), ("Season 5 (AMZN WEB-DL)", 5), ("Season 3 2008 1080p", 3),
+    ("Season 1 (2024)", 1), ("S01 Complete", 1), ("Season 2 [x265]", 2),
+    ("Season 25 Oprah Behind the Scenes", None), ("Series 7 The Contenders", None),
+    ("S07 The Show", None), ("Season 1 Webster", None),
+])
+def test_season_folder_names(name, season):
+    m = pl.SEASON_FOLDER_PATTERN.match(name)
+    assert (int(m.group(1)) if m else None) == season

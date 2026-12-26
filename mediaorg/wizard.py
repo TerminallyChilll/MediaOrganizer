@@ -24,7 +24,7 @@ from .parse import (COMPANION_EXTS, VIDEO_EXTS, companion_tail,
                     custom_patterns_path, is_media_file, load_custom_patterns,
                     parse_name, pre_clean, save_custom_patterns)
 from .plan import (NamingScheme, Op, Plan, check_collisions,
-                   find_show_roots, is_episode_name,
+                   find_show_roots, has_title, is_episode_name,
                    plan_loose_movies, plan_season_structure, sanitize,
                    SEASON_FOLDER_PATTERN)
 
@@ -951,6 +951,18 @@ def _report_misfiled(movies_rows, tv_rows, patterns) -> None:
             print(f"       {name}")
         if len(misfiled_movies) > 5:
             print(f"       ... and {len(misfiled_movies) - 5} more")
+    nameless = [str(row.get('Folder Name') or '') for row in movies_rows
+                if not has_title(Path(str(row.get('Folder Name') or '.')).name)
+                and row.get('Folder Name') != '.']
+    if nameless:
+        print(f"\n   [!] {len(nameless)} movie folder(s) have no title in their "
+              f"name, so they are left alone:")
+        for name in nameless[:5]:
+            print(f"       {name}")
+        if len(nameless) > 5:
+            print(f"       ... and {len(nameless) - 5} more")
+        print("       Type the title in the spreadsheet's 'Title Fixed' column "
+              "to fix them.")
     if misfiled_tv or misfiled_movies:
         print("       Renaming leaves these as they are. Move them to the "
               "right folder\n       and re-scan if you want them organized.")
@@ -1149,10 +1161,12 @@ def _catalog_matches(df_movies, df_tv, tv_path, patterns) -> catalog.LibraryFixe
                 year = excel._safe_int_year(
                     excel.get_val(row, 'Year Fixed', 'Year') or None)
                 files = excel._video_files(row)
-                if excel.is_tv_in_movies(folder, files, patterns):
-                    continue    # not renamed, so there is nothing to look up
-                files = [f for f in files if not is_episode_name(f, patterns)]
-                movies.append((folder, files, year))
+                # What will not be renamed need not be looked up.
+                skip_folder = excel.keeps_folder_name(folder, files, patterns)
+                files = [f for f in files
+                         if not excel.keeps_file_name(folder, f, patterns)]
+                if files or not skip_folder:
+                    movies.append((folder, files, year))
     if df_tv is not None:
         for folder, episodes in df_tv.groupby('Show Folder'):
             folder = excel._clean(folder)
@@ -1574,16 +1588,18 @@ def write_inventory(root: Path, out: Path, dry_run: bool = False) -> bool:
     try:
         if suffix == '.csv':
             import csv
-            with open(out, 'w', newline='', encoding='utf-8-sig') as fh:
+            with open(out, 'w', newline='', encoding='utf-8-sig',
+                      errors='surrogateescape') as fh:
                 writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
                 writer.writeheader()
                 writer.writerows(rows)
         elif suffix == '.txt':
-            out.write_text("\n".join(_inventory_tree(root)), encoding="utf-8")
+            out.write_text("\n".join(_inventory_tree(root)), encoding="utf-8",
+                           errors="surrogateescape")
         else:
             import pandas as pd
             with pd.ExcelWriter(out, engine='openpyxl') as writer:
-                pd.DataFrame(rows).to_excel(writer, sheet_name='Inventory',
+                excel.saveable(pd.DataFrame(rows)).to_excel(writer, sheet_name='Inventory',
                                             index=False)
                 excel._autosize_columns(writer)
     except PermissionError:
@@ -2062,6 +2078,10 @@ Tip: type 'back' or 'b' at any prompt to return here.""")
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        # A file name that is not valid text must not stop the run half way.
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(errors='backslashreplace')
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             try:

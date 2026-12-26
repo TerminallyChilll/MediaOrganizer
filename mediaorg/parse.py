@@ -184,9 +184,29 @@ def _strip_keeping_content(pattern, s: str, flags: int = 0) -> str:
     return out if out.strip() else s
 
 
+# Bytes of a file name that are not valid UTF-8, as Python hands them over.
+_STRAY_BYTE = re.compile('[\udc80-\udcff]')
+_SURROGATE = re.compile('[\ud800-\udfff]')
+
+
+def repair_text(name: str) -> str:
+    """`name` as proper text, for building new names from.
+
+    Files from old Windows machines can carry names in its single-byte
+    encoding: "S\\xed Se Puede" is "S\u00ed Se Puede". Such a name still opens
+    the file, but cannot be printed, saved or measured as UTF-8.
+    """
+    if name.isascii():
+        return name
+    name = _STRAY_BYTE.sub(
+        lambda m: bytes([ord(m.group()) - 0xDC00]).decode('cp1252', 'ignore'),
+        name)
+    return _SURROGATE.sub('', name)
+
+
 def pre_clean(name: str, custom_patterns: list[str] = ()) -> str:
     """Strip things guessit can't be expected to understand."""
-    s = _strip_keeping_content(_WEBSITE_PREFIX, name)
+    s = _strip_keeping_content(_WEBSITE_PREFIX, repair_text(name))
     s = s.replace('&amp;', '&').replace('&quot;', '"').replace('&#039;', "'")
     s = s.replace('&#8217;', "'").replace('&rsquo;', "'").replace('&apos;', "'")
     s = _strip_keeping_content(_HTML_ENTITY, s)
@@ -229,11 +249,19 @@ def _guess_show_folder(cleaned: str):
     Such a folder is never an episode, but guessit reads any trailing number
     as one: "The 100" became "The", "30 Rock" became "Rock", and every file
     in the show was renamed to match. Unless the name really does mention a
-    season, an "episode" found in it is part of the title.
+    season, an "episode" found in it is part of the title. When it does, only
+    what comes before the season is the title: "The 100 Season 2".
     """
     g = _guess(cleaned, None, False)
-    if g.get('episode') is not None and not _SEASON_WORD.search(cleaned):
+    if g.get('episode') is None:
+        return g
+    season = _SEASON_WORD.search(cleaned)
+    if not season:
         return _guess(cleaned, 'movie', False)
+    before = cleaned[:season.start()].rstrip(' ._-([')
+    if before and not re.match(r's\d+[\s._-]*e\d', cleaned[season.start():],
+                               re.IGNORECASE):
+        return _guess_show_folder(before)
     return g
 
 

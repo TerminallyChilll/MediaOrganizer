@@ -13,13 +13,14 @@ from pathlib import Path
 import pandas as pd
 
 from .parse import (COMPANION_EXTS, VIDEO_EXTS, ParsedName, companion_tail,
-                    is_junk_name, is_media_file, parse_name)
-from .plan import (EPISODE_PATTERN, SEASON_FOLDER_PATTERN, NamingScheme, Op,
-                   Plan, build_episode_file_name,
+                    is_junk_name, is_media_file, parse_name, repair_text)
+from .plan import (_MOVIE_SUPPORT_DIRS, _SUPPORT_VIDEO_NAME, EPISODE_PATTERN,
+                   SEASON_FOLDER_PATTERN, SPECIALS_FOLDER_PATTERN,
+                   NamingScheme, Op, Plan, build_episode_file_name,
                    build_movie_file_name, build_movie_folder_name,
                    build_season_folder_name, build_tv_show_folder_name,
                    check_collisions, extract_season_episode,
-                   is_episode_name, norm, sanitize)
+                   has_title, is_episode_name, norm, sanitize)
 
 SOURCE_MISSING = "source missing"
 
@@ -94,6 +95,33 @@ def get_val(row, fixed_col: str, auto_col: str) -> str:
     return fixed if fixed else _clean(row.get(auto_col))
 
 
+# What a spreadsheet cannot hold but a file name can: control characters, and
+# bytes that are not valid UTF-8. Stored as private-use characters, which
+# survive the trip, because the name must come back exact to find the file.
+_UNSAVEABLE = re.compile('[\x00-\x08\x0b-\x1f\udc80-\udcff]')
+_SAVED = re.compile('[\uef00-\uef1f\uef80-\uefff]')
+
+
+def _map_text(df: pd.DataFrame, pattern, change) -> pd.DataFrame:
+    def fix(value):
+        return pattern.sub(change, value) if isinstance(value, str) else value
+    return df.apply(lambda col: col.astype(object).map(fix)
+                    if col.map(lambda v: isinstance(v, str)
+                               and bool(pattern.search(v))).any() else col)
+
+
+def saveable(df: pd.DataFrame) -> pd.DataFrame:
+    return _map_text(df, _UNSAVEABLE,
+                     lambda m: chr(0xEF00 + (ord(m.group()) & 0xFF)))
+
+
+def _restored(df: pd.DataFrame) -> pd.DataFrame:
+    def back(m):
+        byte = ord(m.group()) & 0xFF
+        return chr(byte if byte < 0x80 else 0xDC00 + byte)
+    return _map_text(df, _SAVED, back)
+
+
 def read_library(path: Path):
     """Returns (df_movies | None, df_tv | None, metadata dict)."""
     excel = pd.ExcelFile(path)
@@ -103,7 +131,8 @@ def read_library(path: Path):
     if 'Metadata' in excel.sheet_names:
         df_meta = pd.read_excel(path, sheet_name='Metadata')
         meta = dict(zip(df_meta['Key'].astype(str), df_meta['Value'].astype(str)))
-    return df_movies, df_tv, meta
+    return (None if df_movies is None else _restored(df_movies),
+            None if df_tv is None else _restored(df_tv), meta)
 
 
 def _preserve_fixed_columns(new_df: pd.DataFrame, old_df: pd.DataFrame,
@@ -179,10 +208,10 @@ def write_library(path: Path, movies_rows: list[dict], tv_rows: list[dict],
 
     with pd.ExcelWriter(path, engine='openpyxl') as writer:
         if not movies_df.empty:
-            movies_df.to_excel(writer, sheet_name='Movies', index=False)
+            saveable(movies_df).to_excel(writer, sheet_name='Movies', index=False)
         if not tv_df.empty:
-            tv_df.to_excel(writer, sheet_name='TV Shows', index=False)
-        meta_df.to_excel(writer, sheet_name='Metadata', index=False)
+            saveable(tv_df).to_excel(writer, sheet_name='TV Shows', index=False)
+        saveable(meta_df).to_excel(writer, sheet_name='Metadata', index=False)
         _autosize_columns(writer)
 
 
@@ -212,7 +241,7 @@ def append_changes(path: Path, entries: list[dict]) -> None:
         pass
     with pd.ExcelWriter(path, engine='openpyxl', mode='a',
                         if_sheet_exists='replace') as writer:
-        df_new.to_excel(writer, sheet_name='Changes', index=False)
+        saveable(df_new).to_excel(writer, sheet_name='Changes', index=False)
 
 
 def _companion_ops(video_path: Path, old_base: str, new_base: str, *,
@@ -278,7 +307,7 @@ def _companion_ops(video_path: Path, old_base: str, new_base: str, *,
             tail = p.stem[m.end():] if m else ''
         else:
             continue
-        new_name = new_stem + tail + p.suffix
+        new_name = new_stem + repair_text(tail) + p.suffix
         if _differs(new_name, p.name):
             if claimed is not None:
                 claimed.add(p)
@@ -411,6 +440,39 @@ def is_tv_in_movies(folder: str, video_files: list[str],
         is_episode_name(vf, custom_patterns) for vf in video_files)
 
 
+def is_extras_folder(folder: str) -> bool:
+    """"Movie/Featurettes" or "Movie/BDMV/STREAM": part of a movie, not one."""
+    inside = Path(folder).parts[1:]
+    return bool(inside) and (
+        bool(_MOVIE_SUPPORT_DIRS.match(inside[-1].strip()))
+        or any(SPECIALS_FOLDER_PATTERN.match(part.strip())
+               or part.strip().upper() in ("BDMV", "VIDEO_TS")
+               for part in inside))
+
+
+def _is_extra(folder: str, video: str, custom_patterns=()) -> bool:
+    """A sample or trailer, unless the movie itself is called something like it:
+    "The Interview (2014)/The.Interview.mkv" is the movie."""
+    if not _SUPPORT_VIDEO_NAME.search(Path(video).stem):
+        return False
+    movie = parse_name(Path(folder).name, kind_hint="movie",
+                       custom_patterns=custom_patterns).title
+    return not _SUPPORT_VIDEO_NAME.search(movie)
+
+
+def keeps_folder_name(folder: str, video_files: list[str],
+                      custom_patterns=()) -> bool:
+    """Is this Movies row something a movie name would only make worse?"""
+    return (not has_title(Path(folder).name) or is_extras_folder(folder)
+            or is_tv_in_movies(folder, video_files, custom_patterns))
+
+
+def keeps_file_name(folder: str, video: str, custom_patterns=()) -> bool:
+    return (not has_title(video) or is_extras_folder(folder)
+            or is_episode_name(video, custom_patterns)
+            or _is_extra(folder, video, custom_patterns))
+
+
 def _plan_movie_files(row, folder_path: Path, scheme: NamingScheme,
                       llm_results: dict, custom_patterns, ops: list[Op],
                       folder_parse: ParsedName | None = None,
@@ -434,8 +496,9 @@ def _plan_movie_files(row, folder_path: Path, scheme: NamingScheme,
             new_file = sanitize(stem)
             if not new_file.lower().endswith(ext.lower()):
                 new_file += ext
-        elif is_episode_name(vf, custom_patterns):
-            continue    # see is_tv_in_movies
+        elif keeps_file_name(_clean(row.get('Folder Name')), vf, custom_patterns) \
+                and (has_title(vf) or not get_val(row, 'Title Fixed', '')):
+            continue
         else:
             pf = parse_name(vf, kind_hint="movie", custom_patterns=custom_patterns)
             fix = _fix_for(llm_results, "movie",
@@ -534,8 +597,11 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
             folder_fixed = _clean(row.get('Folder Fixed'))
             # Spreadsheet overrides were previously taken verbatim, so a user
             # typing "Movie: Part 2" produced a destination with a raw colon.
-            if not folder_fixed and is_tv_in_movies(
-                    old_folder, _video_files(row), custom_patterns):
+            if (not folder_fixed
+                    and keeps_folder_name(old_folder, _video_files(row),
+                                          custom_patterns)
+                    and (has_title(Path(old_folder).name)
+                         or not get_val(row, 'Title Fixed', ''))):
                 continue
             folder_size = (_clean_size(row.get('Size (GB)'))
                            if scheme.movie_folder_include_size else None)
