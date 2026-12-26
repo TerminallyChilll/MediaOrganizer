@@ -76,6 +76,7 @@ _RESOLUTION_OR_CODEC_RE = re.compile(
 # Spellings of the same thing that loose_key() treats as equal.
 _PART_WORDS = {"pt": "part", "part": "part", "vol": "volume",
                "volume": "volume", "chapter": "chapter", "ch": "chapter"}
+_JOINED_PART_RE = re.compile(r"\b(pt|part|vol|volume|ch|chapter)(\d+)\b")
 _ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7",
           "viii": "8", "ix": "9", "x": "10"}
 _COUNTING = {"i": "1", "one": "1", "two": "2", "three": "3", "four": "4",
@@ -154,7 +155,8 @@ def loose_key(norm: str) -> str:
     way: "Spiderman" / "Spider-Man", "MASH" / "M*A*S*H", "Matrix, The",
     "Rocky 2" / "Rocky II", "Dune Part 2" / "Dune: Part Two".
     """
-    words = norm.split()
+    # "pt2" and "vol2" are two words written as one.
+    words = _JOINED_PART_RE.sub(r"\1 \2", norm).split()
     if len(words) > 1 and words[-1] in ("the", "a", "an"):
         words = words[:-1]
     elif len(words) > 1 and words[0] in ("the", "a", "an"):
@@ -360,8 +362,12 @@ def _find_without_junk_tail(conn: sqlite3.Connection, title: str,
     Comes at Night" (2017) being cut down to "It" (2017).
     """
     words = normalize_title(title).split()
-    while len(words) > 1 and _is_junk_tail_word(words[-1]):
+    dropped = False
+    # "the" goes too once something after it has: "Blade Runner The Final Cut".
+    while len(words) > 1 and (_is_junk_tail_word(words[-1])
+                              or (dropped and words[-1] == "the")):
         words.pop()
+        dropped = True
         match = _pick_same_words(
             _rows(conn, "norm_title", " ".join(words), kind), year)
         if match is not None and match.match_type != "ambiguous":

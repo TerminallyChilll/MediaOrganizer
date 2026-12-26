@@ -249,3 +249,8 @@ def test_changing_a_result_does_not_affect_the_next_parse():
     first.episodes.append(99)
     again = parse_name("Show.S01E01E02.mkv", kind_hint="episode")
     assert again.title == "Show" and again.episodes == [1, 2]
+
+
+@pytest.mark.parametrize("name", ["The Office UK", "The Office (UK)"])
+def test_british_shows_are_tagged_uk_and_stay_that_way(name):
+    assert parse_name(name, kind_hint="show").title == "The Office (UK)"

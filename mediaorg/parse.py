@@ -329,6 +329,9 @@ def parse_name(name: str, kind_hint: str | None = None,
         country = _first('country')
         if country is not None:
             code = getattr(country, 'alpha2', str(country))
+            # The ISO code is GB, but everyone, media servers included, writes
+            # "The Office (UK)".
+            code = 'UK' if code == 'GB' else code
             if code and not str(title).endswith(f" ({code})"):
                 title = f"{title} ({code})"
 

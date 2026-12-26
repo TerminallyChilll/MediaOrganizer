@@ -275,6 +275,8 @@ def _fix(name, year=None, **kw):
     ("01 - Inception (2010).mkv", "Inception"),
     ("grp-mission.impossible.fallout.2018.mkv", "Mission: Impossible - Fallout"),
     ("wall-e.2008.mkv", "WALL-E"),
+    ("dune pt2 2024.mkv", "Dune: Part Two"),
+    ("Inception The Final Cut (2010).mkv", "Inception"),
 ])
 def test_untidy_names_find_the_real_title(sample_catalog, name, title):
     assert _fix(name)["title"] == title
