@@ -3,7 +3,9 @@ the LLM configuration. These are the parts a user reaches from the menu, and
 none of them had any coverage before."""
 
 import json
+import os
 import re
+import sys
 
 import pytest
 
@@ -1765,3 +1767,235 @@ def test_doctor_check_configs_does_not_import_wizard(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "mediaorg.wizard", None)
     results = doctor.check_configs()
     assert results[0][0] == "OK"
+
+
+def test_numbers_and_final_cuts_are_not_reported_as_episodes(capsys):
+    rows = [{"Folder Name": "f", "Video Files": " | ".join([
+        "Blade.Runner.1982.The.Final.Cut.1080p.BluRay.mkv",
+        "Fahrenheit 451 (2018).mkv", "Blade Runner 2049 (2017).mkv"])}]
+    wizard._report_misfiled(rows, [], [])
+    assert "look like TV episodes" not in capsys.readouterr().out.replace("\n", " ")
+    wizard._report_misfiled(
+        [{"Folder Name": "f", "Video Files": "Show.S01E02.mkv"}], [], [])
+    assert "Show.S01E02.mkv" in capsys.readouterr().out
+
+
+def _full_run(movies, xlsx, monkeypatch, *extra):
+    monkeypatch.setattr("sys.argv", [
+        "run.py", "--action", "full", "--movies", str(movies),
+        "--output", str(xlsx), "--yes", *extra])
+    wizard.main()
+
+
+def test_episodes_in_the_movies_folder_keep_their_names(tmp_path, monkeypatch, capsys):
+    movies = tmp_path / "movies"
+    kept = ["Lost.S01E02.720p/Lost.S01E02.720p.mkv",
+            "Lost.S01E03.720p/Lost.S01E03.720p.mkv",
+            "The.Daily.Show.2024.01.15/The.Daily.Show.2024.01.15.mkv"]
+    for rel in kept + ["Heat.1995.1080p/Heat.1995.1080p.mkv"]:
+        (movies / rel).parent.mkdir(parents=True)
+        (movies / rel).write_bytes(b"x")
+    _full_run(movies, tmp_path / "lib.xlsx", monkeypatch)
+    after = sorted(p.relative_to(movies).as_posix() for p in movies.rglob("*.mkv"))
+    assert after == sorted(kept + ["Heat (1995) [1080p]/Heat (1995) [1080p].mkv"])
+    assert "Undo this entire action" in capsys.readouterr().out
+
+
+def test_a_run_that_changes_nothing_does_not_offer_undo(tmp_path, monkeypatch, capsys):
+    movies = tmp_path / "movies"
+    (movies / "Heat.1995.1080p").mkdir(parents=True)
+    (movies / "Heat.1995.1080p/Heat.1995.1080p.mkv").write_bytes(b"x")
+    _full_run(movies, tmp_path / "lib.xlsx", monkeypatch)
+    capsys.readouterr()
+    _full_run(movies, tmp_path / "lib.xlsx", monkeypatch)
+    out = capsys.readouterr().out
+    assert "Nothing to do (renames)" in out
+    assert "undo" not in out.lower()
+    assert "SKIPPED" not in out and "no longer on disk" in " ".join(out.split())
+
+
+def test_an_old_spreadsheet_row_does_not_block_a_real_rename(tmp_path, monkeypatch):
+    movies = tmp_path / "movies"
+    xlsx = tmp_path / "lib.xlsx"
+    old, new = movies / "Heat.1995.1080p.OLD", movies / "Heat.1995.1080p.NEW"
+    old.mkdir(parents=True)
+    (old / "Heat.1995.1080p.mkv").write_bytes(b"x")
+    wizard.run_scan(str(movies), None, xlsx, assume_yes=True)
+    old.rename(new)
+    _full_run(movies, xlsx, monkeypatch)
+    assert (movies / "Heat (1995) [1080p]/Heat (1995) [1080p].mkv").exists()
+
+
+def test_a_typed_name_still_renames_an_episode_in_movies(tmp_path):
+    import pandas as pd
+    (tmp_path / "Lost.S01E02").mkdir()
+    (tmp_path / "Lost.S01E02/Lost.S01E02.mkv").write_bytes(b"x")
+    df = pd.DataFrame([{"Folder Name": "Lost.S01E02",
+                        "Video Files": "Lost.S01E02.mkv",
+                        "Folder Fixed": "Lost pilot"}])
+    plan = wizard.excel.plan_renames(df, tmp_path, None, None, wizard.NamingScheme())
+    assert [op.dst.name for op in plan.ops] == ["Lost pilot"]
+
+
+def _make_files(root, *paths):
+    for rel in paths:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(rel.encode("utf-8", "surrogateescape"))
+
+
+def _files(root):
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*")
+                  if p.is_file())
+
+
+def _full_tv(tv, xlsx, monkeypatch, *extra):
+    monkeypatch.setattr("sys.argv", ["run.py", "--action", "full", "--tv", str(tv),
+                                     "--output", str(xlsx), "--yes", *extra])
+    wizard.main()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a byte-based file system")
+def test_a_name_that_is_not_valid_text_is_repaired(tmp_path, monkeypatch, capsys):
+    tv = tmp_path / "tv"
+    bad = os.fsdecode(b"Dexter/Season 3/Dexter (2006) - S03E06 - S\xed Se Puede (1080p).mkv")
+    _make_files(tv, bad)
+    _full_tv(tv, tmp_path / "x.xlsx", monkeypatch, "--dry-run")
+    assert _files(tv) == [bad]
+    _full_tv(tv, tmp_path / "x.xlsx", monkeypatch)
+    (after,) = _files(tv)
+    assert "S\u00ed Se Puede" in after
+    after.encode("utf-8")
+    capsys.readouterr()
+    _full_tv(tv, tmp_path / "x.xlsx", monkeypatch)      # reads the sheet back
+    assert "Nothing to do (renames)" in capsys.readouterr().out
+    wizard.run_undo(assume_yes=True)
+    assert Path(_files(tv)[0]).name == Path(bad).name
+
+
+def test_season_packs_are_seasons_not_shows(tmp_path, monkeypatch):
+    tv = tmp_path / "tv"
+    _make_files(tv, "The Big Bang Theory/S07.720p.BluRay/the.big.bang.theory.s07e19.720p.mkv",
+          "The Big Bang Theory/S08.720p.BluRay/the.big.bang.theory.s08e01.720p.mkv",
+          "Everybody Loves Raymond (1996)/Season 5 (AMZN WEB-DL)/"
+          "Everybody Loves Raymond S05E03 - The Wallpaper.mkv",
+          "100/The 100 Season 2/The.100.S02E14.HDTV.mp4")
+    wizard.run_scan(None, str(tv), tmp_path / "scan.xlsx", assume_yes=True)
+    wizard.run_rename(None, str(tv), tmp_path / "scan.xlsx", assume_yes=True)
+    names = {Path(f).name for f in _files(tv)}
+    assert names == {
+        "The Big Bang Theory S07E19 [720p].mkv", "The Big Bang Theory S08E01 [720p].mkv",
+        "Everybody Loves Raymond S05E03 - The Wallpaper.mkv", "The 100 S02E14.mp4"}
+    _full_tv(tv, tmp_path / "x.xlsx", monkeypatch)
+    assert "The Big Bang Theory/Season 7/The Big Bang Theory S07E19 [720p].mkv" in _files(tv)
+
+
+def test_subtitles_in_episode_folders_stay_with_their_episode(tmp_path, monkeypatch):
+    tv = tmp_path / "tv"
+    for e in ("S01E07", "S01E08"):
+        rel = f"DAHMER.{e}.WEBRip.x264-ION10"
+        _make_files(tv, f"Dahmer/{rel}.mp4", f"Dahmer/Subs/{rel}/10_Greek.srt",
+              f"Dahmer/Subs/{rel}/2_English.srt")
+    _full_tv(tv, tmp_path / "x.xlsx", monkeypatch)
+    names = [Path(f).name for f in _files(tv)]
+    assert names == [f"Dahmer {e}{rest}" for e in ("S01E07", "S01E08")
+                     for rest in (".10_Greek.srt", ".2_English.srt", ".mp4")]
+
+
+def test_nameless_movies_and_extras_are_left_alone(tmp_path, monkeypatch, capsys):
+    movies = tmp_path / "movies"
+    kept = ["(2009) [720p]/(2009) [720p].mkv", "Heat (1995) [1080p]/Sample.mkv",
+            "Heat (1995) [1080p]/heat.1995.1080p-trailer.mkv",
+            "Alien (1979)/Featurettes/Teaser.mkv", "Alien (1979)/Featurettes/Making.mkv"]
+    _make_files(movies, *kept, "Heat (1995) [1080p]/heat.1995.1080p.mkv",
+          "The Interview (2014)/The.Interview.mkv", "[REC] (2007)/[REC].2007.mkv")
+    _full_run(movies, tmp_path / "x.xlsx", monkeypatch)
+    after = _files(movies)
+    assert set(kept) <= set(after)
+    assert "Heat (1995) [1080p]/heat (1995) [1080p].mkv" in after
+    assert "The Interview (2014)/The Interview (2014).mkv" in after
+    assert "no title in their name" in capsys.readouterr().out
+
+
+def test_a_second_run_changes_nothing(tmp_path, monkeypatch, capsys):
+    """Names that used to change, or grow, each time the app was run."""
+    tv, movies = tmp_path / "tv", tmp_path / "movies"
+    _make_files(
+        tv, "Married... with Children/Season 11/Married.With.Children.S11E13.T-R-A-S-H.720p.mkv",
+        "The Pitt/Season 2/The Pitt S02E15 -  - 9 00 P M  [1080p].mkv",
+        "1923/Season 1/1923 - S01E08 - Nothing Left to Lose WEBRip-1080p.mkv",
+        "1923/Season 1/1923 S01E08 [1080p] - Nothing Left to Lose WEBRip-1080p-thumb.jpg",
+        # Two copies of one episode: neither can be renamed, nor may its picture.
+        "Black Mirror/Season 4/Black Mirror S04E02 - Arkangel [720p].mkv",
+        "Black Mirror/Season 4/Black.Mirror.S04E02.Arkangel.720p.WEB.mkv",
+        "Black Mirror/Season 4/Black.Mirror.S04E02.Arkangel.720p.WEB-thumb.jpg",
+        "The Mentalist/Season 2/The.Mentalist.S02E21.18-5-4.mkv",
+        "Lost/Season 1/Lost.S01E01.srt", "Lost/Season 1/Lost.S01E01.720p.mkv",
+        "The Wire/Extras/Interviews/The Wire - Season 5 Episode 11 Special - The Last Word.avi")
+    _make_files(
+        movies, "Darjeeling/The.Darjeeling.Limited.2007.avi",
+        "A.Quiet.Place.Part.II.2020.1080p/A.Quiet.Place.Part.II.2020.1080p.mkv",
+        "The Martian (2015) [1080p]/The.Martian.2015.1080p.mkv",
+        "The Martian (2015) [1080p]/The Martian (2015) [1080p]-logo.png",
+        "The Martian (2015) [1080p]/RARBG.com.2015.1080p.mkv",
+        "Madagascar Trilogy/Madagascar.2005.mkv",
+        "Madagascar Trilogy/Madagascar.Escape.2.Africa.2008.mkv",
+        "The Girl in the Spiders Web (2019)/The Girl in the Spiders Web (2019).mkv",
+        "Suntan.2016.FESTIVAL/Suntan.2016.FESTIVAL.mkv")
+    both = ("--movies", str(movies))
+    _full_tv(tv, tmp_path / "1.xlsx", monkeypatch, *both)
+    first = _files(tmp_path / "tv") + _files(movies)
+    names = {Path(f).name for f in first}
+    assert {"Married with Children S11E13 - T-R-A-S-H [720p].mkv",
+            "The Pitt S02E15 - 9 00 P M [1080p].mkv",
+            "1923 S01E08 - Nothing Left to Lose [1080p]-thumb.jpg",
+            "Black.Mirror.S04E02.Arkangel.720p.WEB-thumb.jpg",
+            "The Mentalist S02E21 - 18-5-4.mkv", "Lost S01E01 [720p].srt",
+            "The Wire - Season 5 Episode 11 Special - The Last Word.avi",
+            "The Darjeeling Limited (2007).avi", "RARBG.com.2015.1080p.mkv",
+            "Suntan (2016) {Festival}.mkv"} <= names
+    assert "1923/Season 1/1923 S01E08 - Nothing Left to Lose [1080p].mkv" in first
+    assert "The Martian (2015) [1080p]/The Martian (2015) [1080p]-logo.png" in first
+    for sheet in ("1.xlsx", "2.xlsx"):      # the same spreadsheet, then a new one
+        capsys.readouterr()
+        _full_tv(tv, tmp_path / sheet, monkeypatch, *both)
+        assert _files(tv) + _files(movies) == first
+        assert "FAILED" not in capsys.readouterr().out
+
+
+def test_only_a_seasons_own_year_goes_on_its_folder(tmp_path):
+    from mediaorg import scan
+    _make_files(
+        tmp_path, "Castle/Season 3/Castle.2009.S03E01.mkv",
+        "Heroes/Season 3/Heroes.S03E01.mkv", "Heroes/Season 3/Heroes.S03E02.mkv",
+        "Heroes/Season 3/Heroes.S03E03.1961.mkv",
+        "Real/Season 1/Real.2010.S01E01.mkv", "Real/Season 2/Real.S02E01.2011.mkv")
+    years = {(r["Show Folder"], r["Season"]): r["Season Year"]
+             for r in scan.scan_tv(tmp_path)}
+    assert years == {("Castle", 3): "", ("Heroes", 3): "",
+                     ("Real", 1): 2010, ("Real", 2): 2011}
+    assert all(not k.startswith("_") for r in scan.scan_tv(tmp_path) for k in r)
+    assert all(not k.startswith("_") for r in scan.scan_recursive_tv(tmp_path) for k in r)
+
+
+def test_names_that_say_something_else_than_they_seem(tmp_path, monkeypatch):
+    tv, movies = tmp_path / "tv", tmp_path / "movies"
+    _make_files(
+        tv, "The Traitors (IN)/Season 2/The.Traitors.S02E11.Reunion.mkv",
+        "The Traitors/Season 2/The.Traitors.S02E11.Another.One.mkv",
+        "Night Agent/Season 2/Night.Agent.S02E10.720p.NF-[y2flix.cc].mp4",
+        "1923/Season 1 (1923)/S01E03 Truffle (1923) [720p].mkv",
+        "1923/Season 2 (1923)/S02E01 Wrap (1923) [720p].mkv")
+    _make_files(
+        movies, "Mr Magoo (1997)/Mr. Magoo (1997).mkv",
+        "Mr Magoo (1997)/Mr. Magoo (1997)/poster.jpg",
+        "Mr Magoo (1997)/Mr. Magoo Extra Scenes.mkv")
+    for sheet in ("1.xlsx", "2.xlsx"):
+        _full_tv(tv, tmp_path / sheet, monkeypatch, "--movies", str(movies))
+        assert set(_files(tv)) == {
+            "The Traitors (IN)/Season 2/The Traitors (IN) S02E11 - Reunion.mkv",
+            "The Traitors/Season 2/The Traitors S02E11 - Another One.mkv",
+            "Night Agent/Season 2/Night Agent S02E10 [720p].mp4",
+            "1923/Season 1/1923 S01E03 - Truffle [720p].mkv",
+            "1923/Season 2/1923 S02E01 - Wrap [720p].mkv"}
+        assert "Mr Magoo (1997)/Mr. Magoo (1997).mkv" in _files(movies)

@@ -7,18 +7,24 @@ working: Movies, TV Shows, Metadata, Changes; "… Fixed" override columns.
 
 import os
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 
+from .catalog import loose_key, normalize_title
 from .parse import (COMPANION_EXTS, VIDEO_EXTS, ParsedName, companion_tail,
-                    is_junk_name, is_media_file, parse_name)
-from .plan import (EPISODE_PATTERN, SEASON_FOLDER_PATTERN, NamingScheme, Op,
-                   Plan, build_episode_file_name,
+                    is_junk_name, is_media_file, parse_name, repair_text)
+from .plan import (_MOVIE_SUPPORT_DIRS, _SUPPORT_VIDEO_NAME, EPISODE_PATTERN,
+                   SEASON_FOLDER_PATTERN, SPECIALS_FOLDER_PATTERN,
+                   NamingScheme, Op, Plan, build_episode_file_name,
                    build_movie_file_name, build_movie_folder_name,
                    build_season_folder_name, build_tv_show_folder_name,
-                   check_collisions, extract_season_episode, norm, sanitize)
+                   check_collisions, extract_season_episode,
+                   has_title, is_episode_name, norm, sanitize)
+
+SOURCE_MISSING = "source missing"
 
 _MULTI_EP_PATTERN = re.compile(
     r'(?:[Ss]\d{1,4}[Ee]\d{1,3}(?:[-_.]?[Ee]\d{1,3})*|\d{1,2}[xX]\d{1,2})'
@@ -56,6 +62,30 @@ def _existing_season_dir(show_path: Path, season_num: int) -> str | None:
     return None
 
 
+def _season_folder_year(season_num: int, season_year: str, show_year: int | None,
+                        existing: str | None, scheme: NamingScheme,
+                        show_title: str = '') -> str:
+    """The year to put on a season folder, or '' for none.
+
+    The scan fills in the show's own year when a season's files have none, and
+    files often carry it too ("Breaking Bad (2008) S05E01"). That year is only
+    right for season 1: "Season 5 (2008)" is simply wrong.
+    """
+    show = str(show_year or '')
+    if season_num == 1:
+        if not season_year and scheme.tv_parent_include_year:
+            # The show folder is about to gain this year and the next scan
+            # will read it back, so use it now rather than on a second run.
+            return show
+        return season_year
+    if season_year and season_year != show:
+        return season_year
+    # Renamed files no longer carry a season's real year, so once the folder
+    # has one, it is the only record of it.
+    m = re.search(r'\((\d{4})\)\s*$', existing or '')
+    return m.group(1) if m and m.group(1) not in (show, show_title) else ''
+
+
 def _clean(val) -> str:
     if val is None or (isinstance(val, float) and pd.isna(val)) or pd.isna(val):
         return ''
@@ -68,6 +98,33 @@ def get_val(row, fixed_col: str, auto_col: str) -> str:
     return fixed if fixed else _clean(row.get(auto_col))
 
 
+# What a spreadsheet cannot hold but a file name can: control characters, and
+# bytes that are not valid UTF-8. Stored as private-use characters, which
+# survive the trip, because the name must come back exact to find the file.
+_UNSAVEABLE = re.compile('[\x00-\x08\x0b-\x1f\udc80-\udcff]')
+_SAVED = re.compile('[\uef00-\uef1f\uef80-\uefff]')
+
+
+def _map_text(df: pd.DataFrame, pattern, change) -> pd.DataFrame:
+    def fix(value):
+        return pattern.sub(change, value) if isinstance(value, str) else value
+    return df.apply(lambda col: col.astype(object).map(fix)
+                    if col.map(lambda v: isinstance(v, str)
+                               and bool(pattern.search(v))).any() else col)
+
+
+def saveable(df: pd.DataFrame) -> pd.DataFrame:
+    return _map_text(df, _UNSAVEABLE,
+                     lambda m: chr(0xEF00 + (ord(m.group()) & 0xFF)))
+
+
+def _restored(df: pd.DataFrame) -> pd.DataFrame:
+    def back(m):
+        byte = ord(m.group()) & 0xFF
+        return chr(byte if byte < 0x80 else 0xDC00 + byte)
+    return _map_text(df, _SAVED, back)
+
+
 def read_library(path: Path):
     """Returns (df_movies | None, df_tv | None, metadata dict)."""
     excel = pd.ExcelFile(path)
@@ -77,7 +134,8 @@ def read_library(path: Path):
     if 'Metadata' in excel.sheet_names:
         df_meta = pd.read_excel(path, sheet_name='Metadata')
         meta = dict(zip(df_meta['Key'].astype(str), df_meta['Value'].astype(str)))
-    return df_movies, df_tv, meta
+    return (None if df_movies is None else _restored(df_movies),
+            None if df_tv is None else _restored(df_tv), meta)
 
 
 def _preserve_fixed_columns(new_df: pd.DataFrame, old_df: pd.DataFrame,
@@ -153,10 +211,10 @@ def write_library(path: Path, movies_rows: list[dict], tv_rows: list[dict],
 
     with pd.ExcelWriter(path, engine='openpyxl') as writer:
         if not movies_df.empty:
-            movies_df.to_excel(writer, sheet_name='Movies', index=False)
+            saveable(movies_df).to_excel(writer, sheet_name='Movies', index=False)
         if not tv_df.empty:
-            tv_df.to_excel(writer, sheet_name='TV Shows', index=False)
-        meta_df.to_excel(writer, sheet_name='Metadata', index=False)
+            saveable(tv_df).to_excel(writer, sheet_name='TV Shows', index=False)
+        saveable(meta_df).to_excel(writer, sheet_name='Metadata', index=False)
         _autosize_columns(writer)
 
 
@@ -186,7 +244,41 @@ def append_changes(path: Path, entries: list[dict]) -> None:
         pass
     with pd.ExcelWriter(path, engine='openpyxl', mode='a',
                         if_sheet_exists='replace') as writer:
-        df_new.to_excel(writer, sheet_name='Changes', index=False)
+        saveable(df_new).to_excel(writer, sheet_name='Changes', index=False)
+
+
+_ARTWORK = frozenset("thumb poster fanart banner landscape logo clearlogo "
+                     "clearart discart backdrop keyart screen".split())
+_LANGUAGES = frozenset(
+    "en eng es spa fr fre fra de ger deu it ita pt por nl dut nld sv swe no nor "
+    "da dan fi fin is ice pl pol cs cze ces sk hu hun ro rum ron el gre ell tr "
+    "tur ru rus uk ukr bg bul hr hrv sr srp sl slv he heb ar ara fa per hi hin "
+    "th tha vi vie id ind ms may ja jpn ko kor zh chi zho".split())
+
+
+def _companion_tail_after_code(rest: str, *stems: str) -> str:
+    """What a sidecar's name adds to its video's, given what follows the code.
+
+    In "- The Rule WEBDL-1080p-thumb" only "-thumb" is about the sidecar. The
+    rest describes the episode, and keeping it repeated the title and quality
+    in the new name, once more with every run.
+    """
+    known = {w.lower() for stem in stems for w in re.findall(r'\w+', stem)}
+    words = re.findall(r'(\W*)(\w+)', rest)
+    tail = ''
+    for i, (gap, word) in enumerate(words):
+        low = word.lower()
+        is_language = (i == len(words) - 1 and gap == '.' and low in _LANGUAGES)
+        if not is_language and (low in known or _RELEASE_WORD.fullmatch(low)):
+            continue
+        tail += ('-' if low in _ARTWORK else '.') + word
+    return tail
+
+
+_RELEASE_WORD = re.compile(
+    r'\d{3,4}[pi]|[48]k|uhd|hdr\w*|web|dl|rip|webdl|webrip|blu|ray|bluray|b[dr]rip'
+    r'|hdtv|dvd\w*|remux|[xh]|26[45]|[xh]26[45]|hevc|avc|xvid|10bit|proper|repack'
+    r'|amzn|nf|dsnp|hmax|aac\w*|ac3|e?ac3|ddp?\w*|dts')
 
 
 def _companion_ops(video_path: Path, old_base: str, new_base: str, *,
@@ -249,10 +341,11 @@ def _companion_ops(video_path: Path, old_base: str, new_base: str, *,
         elif code != (None, None) and extract_season_episode(p.name) == code:
             # Keep whatever follows the episode code (e.g. ".en" language tag).
             m = _MULTI_EP_PATTERN.search(p.stem) or EPISODE_PATTERN.search(p.stem)
-            tail = p.stem[m.end():] if m else ''
+            tail = _companion_tail_after_code(p.stem[m.end():], old_stem,
+                                              new_stem) if m else ''
         else:
             continue
-        new_name = new_stem + tail + p.suffix
+        new_name = new_stem + repair_text(tail) + p.suffix
         if _differs(new_name, p.name):
             if claimed is not None:
                 claimed.add(p)
@@ -272,11 +365,26 @@ def _safe_int_year(val) -> int | None:
         return None
 
 
+def _fix_for(results: dict, *key: str) -> dict | None:
+    """The title correction for one row, or None.
+
+    The catalog knows which library, and for a file which folder, a name came
+    from, and keys its answers that way: "movie.mkv" in two folders is two
+    different films. The LLM only ever sees bare names, so fall back to that.
+    """
+    return results.get(key) or results.get(key[-1])
+
+
 def _parsed_from_llm(llm_r: dict, fallback: ParsedName) -> ParsedName:
     p = ParsedName(**{**fallback.__dict__})
     p.title = llm_r.get('title') or p.title
     if llm_r.get('year'):
         p.year = _safe_int_year(llm_r['year'])
+    if 'part' in llm_r:
+        # The catalog title already says "Part 2"; do not add "pt2" after it.
+        p.part = llm_r['part']
+    # Keeps two cuts of one film from being given the same name.
+    p.edition = p.edition or llm_r.get('edition')
     # The prompt asks for quality and _parse_llm_response returns it, but it
     # used to be dropped here — so on a name guessit could not read at all,
     # the LLM's resolution was thrown away and the new name had no [1080p].
@@ -357,6 +465,72 @@ def _fixed_video_files(row, count: int) -> tuple[list[str], str | None]:
     return parts, None
 
 
+@dataclass(frozen=True)
+class _SidecarOp(Op):
+    """A rename that only makes sense if the one of its video goes through."""
+    video: Path | None = None
+
+
+def _show_key(title: str) -> str:
+    """A show's name without what people write differently: "The Office (US)",
+    "the office", "Mork and Mindy"."""
+    title = re.sub(r'(?:\s*\((?:[A-Za-z]{2,3}|\d{4})\))+\s*$', '', title)
+    return loose_key(normalize_title(title))
+
+
+def _add_video_rename(ops: list[Op], video: Path, new_name: str,
+                      claimed: set[Path] | None) -> None:
+    for op in _companion_ops(video, video.name, new_name, claimed=claimed):
+        ops.append(_SidecarOp(op.kind, op.src, op.dst, video=video))
+    ops.append(Op("move", video, video.with_name(new_name)))
+
+
+def is_tv_in_movies(folder: str, video_files: list[str],
+                    custom_patterns=()) -> bool:
+    """Is this Movies row really a TV episode, or a folder of them?
+
+    A movie name has nowhere to put an episode number, so renaming one threw
+    it away: "Lost.S01E02" and "Lost.S01E03" both became "Lost".
+    """
+    if is_episode_name(Path(folder).name, custom_patterns):
+        return True
+    return bool(video_files) and all(
+        is_episode_name(vf, custom_patterns) for vf in video_files)
+
+
+def is_extras_folder(folder: str) -> bool:
+    """"Movie/Featurettes" or "Movie/BDMV/STREAM": part of a movie, not one."""
+    inside = Path(folder).parts[1:]
+    return bool(inside) and (
+        bool(_MOVIE_SUPPORT_DIRS.match(inside[-1].strip()))
+        or any(SPECIALS_FOLDER_PATTERN.match(part.strip())
+               or part.strip().upper() in ("BDMV", "VIDEO_TS")
+               for part in inside))
+
+
+def _is_extra(folder: str, video: str, custom_patterns=()) -> bool:
+    """A sample or trailer, unless the movie itself is called something like it:
+    "The Interview (2014)/The.Interview.mkv" is the movie."""
+    if not _SUPPORT_VIDEO_NAME.search(Path(video).stem):
+        return False
+    movie = parse_name(Path(folder).name, kind_hint="movie",
+                       custom_patterns=custom_patterns).title
+    return not _SUPPORT_VIDEO_NAME.search(movie)
+
+
+def keeps_folder_name(folder: str, video_files: list[str],
+                      custom_patterns=()) -> bool:
+    """Is this Movies row something a movie name would only make worse?"""
+    return (not has_title(Path(folder).name) or is_extras_folder(folder)
+            or is_tv_in_movies(folder, video_files, custom_patterns))
+
+
+def keeps_file_name(folder: str, video: str, custom_patterns=()) -> bool:
+    return (not has_title(video) or is_extras_folder(folder)
+            or is_episode_name(video, custom_patterns)
+            or _is_extra(folder, video, custom_patterns))
+
+
 def _plan_movie_files(row, folder_path: Path, scheme: NamingScheme,
                       llm_results: dict, custom_patterns, ops: list[Op],
                       folder_parse: ParsedName | None = None,
@@ -380,10 +554,15 @@ def _plan_movie_files(row, folder_path: Path, scheme: NamingScheme,
             new_file = sanitize(stem)
             if not new_file.lower().endswith(ext.lower()):
                 new_file += ext
+        elif keeps_file_name(_clean(row.get('Folder Name')), vf, custom_patterns) \
+                and (has_title(vf) or not get_val(row, 'Title Fixed', '')):
+            continue
         else:
             pf = parse_name(vf, kind_hint="movie", custom_patterns=custom_patterns)
-            if vf in llm_results:
-                pf = _parsed_from_llm(llm_results[vf], pf)
+            fix = _fix_for(llm_results, "movie",
+                           _clean(row.get('Folder Name')), vf)
+            if fix:
+                pf = _parsed_from_llm(fix, pf)
             if get_val(row, 'Title Fixed', ''):
                 pf.title = get_val(row, 'Title Fixed', '')
             # Honor Fixed-column overrides on file-level parses too, so Year
@@ -402,9 +581,7 @@ def _plan_movie_files(row, folder_path: Path, scheme: NamingScheme,
         # Guard against a stem-less name (".mkv"): sanitize now always
         # returns a fallback, but the check keeps the invariant local.
         if Path(new_file).stem and _differs(new_file, vf):
-            ops.extend(_companion_ops(folder_path / vf, vf, new_file,
-                                      claimed=claimed_companions))
-            ops.append(Op("move", folder_path / vf, folder_path / new_file))
+            _add_video_rename(ops, folder_path / vf, new_file, claimed_companions)
 
 
 def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
@@ -452,10 +629,11 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
             # 2049 (2017)" — which is our own output — as an episode number,
             # and the second run renames the file to "Blade Runner (2017)".
             # "300 (2006) [1080p].mkv" grew a new "() [1080p]" every run.
-            p = parse_name(old_folder, kind_hint="movie",
+            p = parse_name(Path(old_folder).name, kind_hint="movie",
                            custom_patterns=custom_patterns)
-            if old_folder in llm_results:
-                p = _parsed_from_llm(llm_results[old_folder], p)
+            fix = _fix_for(llm_results, "movie", old_folder)
+            if fix:
+                p = _parsed_from_llm(fix, p)
             if get_val(row, 'Title Fixed', ''):
                 p.title = get_val(row, 'Title Fixed', '')
             if get_val(row, 'Year Fixed', ''):
@@ -475,6 +653,12 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
             folder_fixed = _clean(row.get('Folder Fixed'))
             # Spreadsheet overrides were previously taken verbatim, so a user
             # typing "Movie: Part 2" produced a destination with a raw colon.
+            if (not folder_fixed
+                    and keeps_folder_name(old_folder, _video_files(row),
+                                          custom_patterns)
+                    and (has_title(Path(old_folder).name)
+                         or not get_val(row, 'Title Fixed', ''))):
+                continue
             folder_size = (_clean_size(row.get('Size (GB)'))
                            if scheme.movie_folder_include_size else None)
             new_folder = sanitize(folder_fixed) if folder_fixed else \
@@ -515,9 +699,11 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
             show_path = tv_path if show_is_root else tv_path / show_folder
 
             p_show = parse_name(Path(tv_path).name if show_is_root else show_name,
-                                custom_patterns=custom_patterns)
-            if show_folder in llm_results:
-                p_show = _parsed_from_llm(llm_results[show_folder], p_show)
+                                kind_hint="show", custom_patterns=custom_patterns)
+            folder_title = p_show.title     # before the catalog respells it
+            fix = _fix_for(llm_results, "tv", show_folder)
+            if fix:
+                p_show = _parsed_from_llm(fix, p_show)
             title_fixed = _first_non_empty(show_eps, 'Title Fixed')
             if title_fixed:
                 p_show.title = title_fixed
@@ -530,6 +716,8 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
             if s1_year:
                 p_show.year = _safe_int_year(s1_year)
 
+            show_keys = {_show_key(p_show.title), _show_key(folder_title),
+                         _show_key(Path(tv_path).name)}
             season_ops: list[Op] = []
             show_eps = show_eps.copy()
             show_eps['_season_key'] = show_eps['Season'].map(_season_group_key)
@@ -541,7 +729,6 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
                     continue
                 season_num = int(season_num)
                 season_year = _first_non_empty(season_eps, 'Season Year')
-
                 for _, episode in season_eps.iterrows():
                     rel = _clean(episode.get('Episode File'))
                     if not rel:
@@ -552,10 +739,22 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
 
                     pe = parse_name(base, kind_hint="episode",
                                     custom_patterns=custom_patterns)
-                    if base in llm_results:
-                        pe = _parsed_from_llm(llm_results[base], pe)
+                    if (EPISODE_PATTERN.match(base) and pe.source == "guessit"
+                            and not pe.episode_title):
+                        # "S01E03 Truffle.mkv" leaves the show to its folder,
+                        # so what guessit calls the title is the episode's.
+                        # Unless it is the show after all: "S01E02 - Snowfall".
+                        if _show_key(pe.title) not in show_keys:
+                            pe.episode_title, pe.title = pe.title, ''
+                    fix = _fix_for(llm_results, "tv", show_folder, base)
+                    if fix:
+                        pe = _parsed_from_llm(fix, pe)
                     pe.title = p_show.title if not show_is_season else (pe.title or Path(tv_path).name)
                     s, e = extract_season_episode(base)
+                    if s is None and season_num == 0 and pe.date is None:
+                        # In an extras folder. "Season 5 Episode 11 Special"
+                        # there is not episode 11 of season 0.
+                        continue
                     pe.season = s if s is not None else season_num
                     if not pe.episodes and e is not None:
                         pe.episodes = [e]
@@ -586,13 +785,16 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
                     if not new_base.lower().endswith(ext.lower()):
                         new_base += ext
                     if Path(new_base).stem and _differs(new_base, base):
-                        ops.extend(_companion_ops(old_path, base, new_base,
-                                                  claimed=claimed_companions))
-                        ops.append(Op("move", old_path, old_path.parent / new_base))
+                        _add_video_rename(ops, old_path, new_base,
+                                          claimed_companions)
 
                 if not show_is_season:
                     old_season = _existing_season_dir(show_path, season_num)
-                    new_season = build_season_folder_name(season_num, season_year, scheme)
+                    new_season = build_season_folder_name(
+                        season_num,
+                        _season_folder_year(season_num, season_year, p_show.year,
+                                            old_season, scheme, p_show.title),
+                        scheme)
                     if old_season and _differs(new_season, old_season):
                         season_ops.append(Op("move", show_path / old_season,
                                              show_path / new_season))
@@ -613,7 +815,31 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
                         dest = tv_path / new_show
                     ops.append(Op("move", show_path, dest))
 
-    plan = check_collisions(ops)
+    # An appended spreadsheet still lists the names from before the last
+    # rename. Left in, such a row could claim the name a real file needs and
+    # get both skipped. Every op here starts from a path that exists now, so
+    # nothing planned is lost.
+    present = []
+    for op in ops:
+        if os.path.lexists(op.src):
+            present.append(op)
+        else:
+            pre_skipped.append((op, f"{SOURCE_MISSING}: {op.src}"))
+    plan = check_collisions(present)
+    # A video that has to keep its name keeps its subtitles and artwork too.
+    # Renaming those alone took them further from it with every run.
+    stuck = {op.src for op, _reason in plan.skipped}
+    if any(getattr(op, 'video', None) in stuck for op in plan.ops):
+        plan = check_collisions(
+            [op for op in present if getattr(op, 'video', None) not in stuck])
+    # Children before parents, whatever order the rows came in: a folder
+    # renamed first takes the files still waiting inside it to a new path.
+    renamed: set[Path] = set()
+    for op in plan.ops:
+        if not renamed.isdisjoint(op.src.parents):
+            plan.ops.sort(key=lambda o: -len(o.src.parts))
+            break
+        renamed.add(op.src)
     if pre_skipped:
         plan.skipped = pre_skipped + plan.skipped
     return plan

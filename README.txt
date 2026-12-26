@@ -61,6 +61,10 @@ Features
   * Self-updating: the wizard tells you how many commits behind you are and
     prints the command (and the folder to run it in) to catch up -- or press
     [U] and it updates itself. See Updating.
+  * Title catalog (optional): download a list of real movies and shows once,
+    and names are matched against it offline: spiderman.2002 -> Spider-Man
+    (2002), rocky.2.1979 -> Rocky II (1979). Probable misspellings (Incpetion)
+    are shown to you first. See Offline title catalog.
   * LLM support (optional): names guessit can't parse are offered to a local
     (Ollama) or cloud (OpenAI/Gemini) model. Configure it with environment
     variables (OLLAMA_URL, OPENAI_API_KEY, GEMINI_API_KEY) or answer the
@@ -261,14 +265,15 @@ Launching python run.py opens the interactive wizard:
     [7] Inventory every file    (every file, media or not -> xlsx/csv/txt)
     [8] Custom word list        (add / remove words stripped from names)
     [9] Undo last run
+    [C] Offline title catalog   (download / update IMDb backup list)
     [U] Update Media Organizer  (git pull + dependencies)
     [0] Exit
 
 Every flow that changes anything follows the same shape:
 
 pick the folder -> pick what to do -> check the word list -> choose the naming
-engine (guessit or an LLM) -> see the full before/after list -> review it ->
-apply -> keep it or have it all put back.
+engine (guessit, the title catalog, or an LLM) -> see the full before/after
+list -> review it -> apply -> keep it or have it all put back.
 
 Nothing touches your files until you've seen the full list of changes and said
 yes, and nothing stays changed until you've looked at the result and said yes
@@ -454,8 +459,10 @@ Variable        Used for
 --------------  ----------------------------------------------------
 OLLAMA_URL      Ollama endpoint, default http://localhost:11434
 OLLAMA_MODEL    Preselects a model instead of choosing from the list
-OPENAI_API_KEY  OpenAI (gpt-4o-mini)
-GEMINI_API_KEY  Google Gemini (gemini-2.0-flash)
+OPENAI_API_KEY  OpenAI
+GEMINI_API_KEY  Google Gemini
+OPENAI_MODEL    OpenAI model, default gpt-6-luna
+GEMINI_MODEL    Gemini model, default gemini-3.6-flash
 
 The environment takes precedence over a saved key, which is what makes the
 Docker services work -- docker-compose.yml passes all of these through. A key
@@ -470,6 +477,47 @@ specifically, and the response parser copes with the usual local-model output
 -- markdown fences, single quotes, trailing commas, a wrapper object, or
 alternative field names. If a batch fails, the run continues with the names
 that did come back.
+
+Offline title catalog
+~~~~~~~~~~~~~~~~~~~~~
+
+A list of real movie and show titles, kept on your computer. guessit can tell
+which part of a file name is the title, but not whether the title is right;
+the catalog can. Download it once:
+
+    python run.py --update-catalog
+
+or use menu option [C]. Nothing is downloaded until you do. Run it again
+whenever you want newer releases. From then on it is the default renaming
+engine ([4]), and unattended and --dry-run renames use it too.
+
+On disk                   Becomes
+------------------------  ------------------------
+spiderman.2002.mkv        Spider-Man (2002).mkv
+Rocky.2.1979.mkv          Rocky II (1979).mkv
+Matrix, The (1999).mkv    The Matrix (1999).mkv
+Dune.Part.2.2024.mkv      Dune Part Two (2024).mkv
+01 - Iron Man (2008).mkv  Iron Man (2008).mkv
+
+It would rather leave a name alone than guess:
+
+  * The year has to agree (one year either way) before a looser match counts.
+  * When several releases share a name, such as The Thing (1982 and 2011), no
+    year is added. A file does use the year of the folder it is in.
+  * Misspellings are listed for you to accept, all or by number. Unattended
+    runs list them and change nothing.
+  * Movies are only matched to movies, and shows to shows.
+  * A film with two titles keeps the one you have: Robinson Crusoe (2016) does
+    not become The Wild Life, IMDb's main title for it.
+  * Anything not in the list keeps the name guessit worked out. Your ... Fixed
+    columns still win over everything.
+
+The list is built from IMDb's non-commercial datasets
+(https://developer.imdb.com/non-commercial-datasets/), for personal use, and
+leaves out titles with very few votes. It is stored in .media_catalog.db next
+to the app (override with MEDIAORG_CATALOG). To build it from files you
+already have, set MEDIAORG_BASICS_SOURCE and MEDIAORG_RATINGS_SOURCE;
+MEDIAORG_BASICS_SHA256 and MEDIAORG_RATINGS_SHA256 optionally verify them.
 
 The Fixed-columns workflow
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

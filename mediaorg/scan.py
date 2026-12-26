@@ -13,7 +13,7 @@ from tqdm import tqdm
 
 from .parse import (VIDEO_EXTS, is_junk_dir, is_junk_name, is_media_file,
                     parse_name)
-from .plan import (SEASON_FOLDER_PATTERN, SPECIALS_FOLDER_PATTERN,
+from .plan import (EPISODE_PATTERN, SEASON_FOLDER_PATTERN, SPECIALS_FOLDER_PATTERN,
                    extract_season_episode, find_show_roots,
                    has_season_structure)
 
@@ -53,6 +53,44 @@ def _episode_key(filename: str, custom_patterns: list[str] = ()):
     return None, None, None
 
 
+def _season_year(filename: str, parsed) -> int | None:
+    """The year in an episode's name, if it can be about its season.
+
+    In "Castle.2009.S03E01" it is the show's: that is how the name tells it
+    from another show called Castle.
+    """
+    if parsed.year is None:
+        return None
+    code = EPISODE_PATTERN.search(filename)
+    at = filename.find(str(parsed.year))
+    return parsed.year if code is None or at > code.start() else None
+
+
+def _settle_season_years(rows: list[dict], show_years: dict[str, int | None]) -> None:
+    """Fill in 'Season Year', one answer for each season.
+
+    One episode with a number like a year in its title ("1961") must not date
+    the whole season, so at least half the files have to say it. Rows carry
+    ('_year', '_name_year') from the scan; season 1 may use either, because
+    its year is the show's.
+    """
+    seasons: dict[tuple, list[dict]] = {}
+    for row in rows:
+        seasons.setdefault((row['Show Folder'], row['Season']), []).append(row)
+    for (show, season), group in seasons.items():
+        # The show "1923" is not from 1923, though its files may say so.
+        own_name = str(group[0].get('Title', ''))
+        key = '_name_year' if season == 1 else '_year'
+        found = [r.get(key) for r in group
+                 if r.get(key) and str(r[key]) != own_name]
+        agreed = len(set(found)) == 1 and 2 * len(found) >= len(group)
+        year = found[0] if agreed else show_years.get(show)
+        for row in group:
+            row['Season Year'] = year or ''
+            row.pop('_year', None)
+            row.pop('_name_year', None)
+
+
 def folder_size_gb(path: Path) -> float:
     total = 0
     for dirpath, _dirnames, filenames in _walk(path):
@@ -73,7 +111,8 @@ def scan_movies(movies_root: Path, custom_patterns: list[str] = ()) -> list[dict
     rows = []
     for folder_name in tqdm(folders, desc="Scanning Movies", unit="folder"):
         folder_path = movies_root / folder_name
-        p = parse_name(folder_name, custom_patterns=custom_patterns)
+        p = parse_name(folder_name, kind_hint="movie",
+                       custom_patterns=custom_patterns)
         try:
             video_files = sorted(
                 e.name for e in os.scandir(folder_path)
@@ -85,7 +124,7 @@ def scan_movies(movies_root: Path, custom_patterns: list[str] = ()) -> list[dict
         for vf in video_files:
             if year and quality:
                 break
-            pf = parse_name(vf, custom_patterns=custom_patterns)
+            pf = parse_name(vf, kind_hint="movie", custom_patterns=custom_patterns)
             year = year or pf.year
             quality = quality or pf.quality
         rows.append({
@@ -221,10 +260,13 @@ def scan_tv(tv_root: Path, custom_patterns: list[str] = ()) -> list[dict]:
     # episodes underneath were invisible.
     show_roots = find_show_roots(tv_root)
     rows = []
+    show_years: dict[str, int | None] = {}
     for show_path in tqdm(show_roots, desc="Scanning TV Shows", unit="show"):
         folder_name = '.' if show_path == tv_root else _rel(show_path, tv_root)
         # Parse the show's own directory name, never the path leading to it.
-        p = parse_name(show_path.name, custom_patterns=custom_patterns)
+        p = parse_name(show_path.name, kind_hint="show",
+                       custom_patterns=custom_patterns)
+        show_years[folder_name] = p.year
         episodes = _scan_show_episodes(show_path, custom_patterns)
         if not episodes:
             rows.append({
@@ -243,12 +285,16 @@ def scan_tv(tv_root: Path, custom_patterns: list[str] = ()) -> list[dict]:
                 'Show Folder': folder_name, 'Folder Fixed': '',
                 'Title': p.title, 'Title Fixed': '',
                 'Season': ep['season'],
-                'Season Year': pf.year or p.year or '',
+                'Season Year': '',
+                '_year': _season_year(Path(ep['rel_path']).name, pf),
+                '_name_year': pf.year,
                 'Episode': ep['episode'],
                 'Episode File': ep['rel_path'], 'File Fixed': '',
                 'Quality': pf.quality or '', 'Quality Fixed': '',
                 'Size (GB)': ep['size'],
             })
+
+    _settle_season_years(rows, show_years)
 
     # Every directory the show search could not explain gets a placeholder
     # row. That is what tells run_scan to fall back to a full recursive walk
@@ -258,7 +304,8 @@ def scan_tv(tv_root: Path, custom_patterns: list[str] = ()) -> list[dict]:
     # covered, so any *other* unrecognised subtree beneath it lost both its
     # row and its fallback and disappeared without a trace.
     for unexplained in _unexplained_dirs(tv_root, show_roots):
-        p = parse_name(unexplained.name, custom_patterns=custom_patterns)
+        p = parse_name(unexplained.name, kind_hint="show",
+                       custom_patterns=custom_patterns)
         rows.append({
             'Show Folder': _rel(unexplained, tv_root), 'Folder Fixed': '',
             'Title': p.title, 'Title Fixed': '',
@@ -317,7 +364,8 @@ def scan_recursive(root: Path, custom_patterns: list[str] = (),
         except ValueError:
             folder_name = str(folder_path)
 
-        p = parse_name(folder_path.name, custom_patterns=custom_patterns)
+        p = parse_name(folder_path.name, kind_hint="movie",
+                       custom_patterns=custom_patterns)
         video_names = [vp.name for vp in video_paths]
 
         # Fill year/quality from video files when the folder name lacks them
@@ -325,7 +373,7 @@ def scan_recursive(root: Path, custom_patterns: list[str] = (),
         for vp in video_paths:
             if year and quality:
                 break
-            pf = parse_name(vp.name, custom_patterns=custom_patterns)
+            pf = parse_name(vp.name, kind_hint="movie", custom_patterns=custom_patterns)
             year = year or pf.year
             quality = quality or pf.quality
 
@@ -387,6 +435,7 @@ def scan_recursive_tv(root: Path, custom_patterns: list[str] = (),
         return []
 
     rows: list[dict] = []
+    show_years: dict[str, int | None] = {}
     for show_path, video_path in tqdm(
         sorted(all_files, key=lambda x: (str(x[0]), x[1].name)),
         desc="Scanning TV recursively", unit="file"
@@ -400,7 +449,9 @@ def scan_recursive_tv(root: Path, custom_patterns: list[str] = (),
         # (e.g. "Season 1", "s01"), use its parent as the show folder
         # so nested layouts such as Genre/Show/Season 1/file.mkv
         # correctly record Show Folder = Genre/Show.
-        if show_path != base and _is_seasonish(show_path.name):
+        # Repeated, because "Show/Extras/Interviews" is two such folders deep
+        # and "Extras" is not the name of a show.
+        while show_path != base and _is_seasonish(show_path.name):
             try:
                 show_folder = _rel(show_path.parent, base)
             except ValueError:
@@ -408,7 +459,8 @@ def scan_recursive_tv(root: Path, custom_patterns: list[str] = (),
             show_path = show_path.parent
 
         # Parse show title from the folder name
-        p_show = parse_name(show_path.name, custom_patterns=custom_patterns)
+        p_show = parse_name(show_path.name, kind_hint="show",
+                            custom_patterns=custom_patterns)
         # Parse season/episode/quality from the filename
         pf = parse_name(video_path.name, kind_hint="episode",
                         custom_patterns=custom_patterns)
@@ -419,13 +471,15 @@ def scan_recursive_tv(root: Path, custom_patterns: list[str] = (),
         except OSError:
             size_gb = 0.0
 
+        show_years[show_folder] = p_show.year
         rows.append({
             'Show Folder': show_folder, 'Folder Fixed': '',
             'Title': p_show.title, 'Title Fixed': '',
             # Empty (not '0') when undetectable: plan_renames skips those rows
             # rather than inventing an S00E00 name for them.
             'Season': s if s is not None else '',
-            'Season Year': pf.year or p_show.year or '',
+            'Season Year': '',
+            '_year': _season_year(video_path.name, pf), '_name_year': pf.year,
             'Episode': ep if ep is not None else '',
             'Episode File': _rel(video_path, show_path),
             'File Fixed': '',
@@ -433,4 +487,5 @@ def scan_recursive_tv(root: Path, custom_patterns: list[str] = (),
             'Size (GB)': size_gb,
         })
 
+    _settle_season_years(rows, show_years)
     return rows

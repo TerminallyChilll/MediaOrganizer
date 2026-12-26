@@ -16,15 +16,17 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from . import excel, extfix, llm, scan, update
+from . import catalog, excel, extfix, llm, scan, update
 from .execute import (execute, journal_path, last_run_ops, list_runs,
                       pending_runs, recover, undo_last, undo_last_run,
                       undo_run, undo_session)
 from .parse import (COMPANION_EXTS, VIDEO_EXTS, companion_tail,
                     custom_patterns_path, is_media_file, load_custom_patterns,
                     parse_name, pre_clean, save_custom_patterns)
-from .plan import (NamingScheme, Op, Plan, check_collisions, find_show_roots,
-                   plan_loose_movies, plan_season_structure, sanitize)
+from .plan import (NamingScheme, Op, Plan, check_collisions,
+                   find_show_roots, has_title, is_episode_name,
+                   plan_loose_movies, plan_season_structure, sanitize,
+                   SEASON_FOLDER_PATTERN)
 
 CONFIG_FILE = ".media_renamer_config.json"
 #: Seconds a launch will ever spend waiting for the update check.
@@ -645,7 +647,9 @@ def confirm_and_execute(plan: Plan, journal: Path, dry_run: bool = False,
         # that most needs one.
         if outcome in (GateOutcome.REVERTED, GateOutcome.NOTHING):
             return []
-    else:
+    elif result.done:
+        # Only when something changed: with nothing of this run to reverse,
+        # undo goes back to the one before it.
         undo = (f"python run.py --undo-run {result.run_id}" if result.run_id
                 else "python run.py --undo")
         print(f"Undo any time: menu option [9] or '{undo}' "
@@ -924,7 +928,7 @@ def _report_misfiled(movies_rows, tv_rows, patterns) -> None:
             vf = vf.strip()
             if not vf:
                 continue
-            if parse_name(vf, custom_patterns=patterns).kind == 'episode':
+            if is_episode_name(vf, patterns):
                 misfiled_tv.append(f"{row.get('Folder Name', '?')}/{vf}")
     for row in tv_rows:
         rel = str(row.get('Episode File') or '')
@@ -947,8 +951,20 @@ def _report_misfiled(movies_rows, tv_rows, patterns) -> None:
             print(f"       {name}")
         if len(misfiled_movies) > 5:
             print(f"       ... and {len(misfiled_movies) - 5} more")
+    nameless = [str(row.get('Folder Name') or '') for row in movies_rows
+                if not has_title(Path(str(row.get('Folder Name') or '.')).name)
+                and row.get('Folder Name') != '.']
+    if nameless:
+        print(f"\n   [!] {len(nameless)} movie folder(s) have no title in their "
+              f"name, so they are left alone:")
+        for name in nameless[:5]:
+            print(f"       {name}")
+        if len(nameless) > 5:
+            print(f"       ... and {len(nameless) - 5} more")
+        print("       Type the title in the spreadsheet's 'Title Fixed' column "
+              "to fix them.")
     if misfiled_tv or misfiled_movies:
-        print("       Renaming leaves these where they are. Move them to the "
+        print("       Renaming leaves these as they are. Move them to the "
               "right folder\n       and re-scan if you want them organized.")
 
 
@@ -1135,14 +1151,101 @@ def _llm_candidates(df_movies, df_tv, patterns) -> list[str]:
             if parse_name(n, custom_patterns=patterns).source == "raw"]
 
 
-def _ask_llm_results(df_movies, df_tv, patterns) -> dict:
+def _catalog_matches(df_movies, df_tv, tv_path, patterns) -> catalog.LibraryFixes:
+    """Look the scanned library up in the offline catalog."""
+    movies, shows = [], []
+    if df_movies is not None:
+        for _, row in df_movies.iterrows():
+            folder = excel._clean(row.get('Folder Name'))
+            if folder:
+                year = excel._safe_int_year(
+                    excel.get_val(row, 'Year Fixed', 'Year') or None)
+                files = excel._video_files(row)
+                # What will not be renamed need not be looked up.
+                skip_folder = excel.keeps_folder_name(folder, files, patterns)
+                files = [f for f in files
+                         if not excel.keeps_file_name(folder, f, patterns)]
+                if files or not skip_folder:
+                    movies.append((folder, files, year))
+    if df_tv is not None:
+        for folder, episodes in df_tv.groupby('Show Folder'):
+            folder = excel._clean(folder)
+            if not folder:
+                continue
+            if folder == '.':
+                if tv_path:
+                    shows.append((folder, Path(tv_path).name, []))
+                continue
+            name = Path(folder).name
+            # Scanned from inside one show, the "shows" are its seasons and
+            # the title can only come from the episodes themselves.
+            own_titles = ([Path(f).name for f in
+                           map(excel._clean, episodes['Episode File']) if f]
+                          if SEASON_FOLDER_PATTERN.match(name.strip()) else [])
+            shows.append((folder, name, own_titles))
+    return catalog.match_library(movies, shows, custom_patterns=patterns)
+
+
+def _catalog_results(df_movies, df_tv, tv_path, patterns, *,
+                     interactive: bool) -> dict:
+    """Title fixes from the catalog, asking about probable misspellings.
+
+    Unattended runs only list the misspellings: nobody is there to say that
+    "The Boy" really was meant to be "The Bay".
+    """
+    found = _catalog_matches(df_movies, df_tv, tv_path, patterns)
+    total = len(found.suggestions)
+    print(f"[OK] {len(found.fixes)} of {found.checked} name(s) found in the "
+          f"title catalog. The rest keep the name guessit worked out.")
+    if not total:
+        return found.fixes
+    print(f"\n{total} name(s) look misspelled:")
+    shown = total if interactive else min(total, 30)
+    for i, (_keys, name, match) in enumerate(found.suggestions[:shown], 1):
+        print(f"  {i:>3}. {name}\n       -> {match.title}")
+    if shown < total:
+        print(f"  ... and {total - shown} more")
+    if not interactive:
+        print("       Not changed. Run the rename from the menu to accept them.")
+        return found.fixes
+    while True:
+        answer = prompt_input("Fix which? 'a' for all, numbers like 1,3-5, "
+                              "or Enter for none: ").strip().lower()
+        if not answer:
+            return found.fixes
+        chosen = (range(total) if answer in ('a', 'all')
+                  else _parse_item_numbers(answer, total))
+        if chosen:
+            for index in chosen:
+                found.accept(index)
+            return found.fixes
+        print(f"[!] Please enter 'a', or numbers between 1 and {total}.")
+
+
+def _ask_llm_results(df_movies, df_tv, patterns, tv_path=None) -> dict:
+    # Someone who has downloaded the catalog wants it used.
+    installed = catalog.catalog_stats() is not None
+    default = '4' if installed else '1'
     print("\nRenaming engine:")
-    print("  [1] guessit (fast, offline - recommended)")
+    print("  [1] guessit only (fast, offline)")
     print("  [2] guessit + local LLM (Ollama) for unparseable names")
     print("  [3] guessit + cloud LLM (OpenAI / Gemini) for unparseable names")
-    choice = prompt_input("Select (1-3) [1]: ", default='1')
-    if choice not in ('2', '3'):
+    print("  [4] guessit + title catalog (offline list of real movies and "
+          "shows - recommended)")
+    choice = prompt_input(f"Select (1-4) [{default}]: ", default=default)
+    if choice not in ('2', '3', '4'):
         return {}
+
+    if choice == '4':
+        if not installed:
+            if not ask_yes_no("The title catalog is not on this computer yet. "
+                              "Download it from IMDb now? (one time, a few "
+                              "hundred MB)", default=True):
+                return {}
+            if not run_update_catalog():
+                return {}
+        return _catalog_results(df_movies, df_tv, tv_path, patterns,
+                                interactive=True)
 
     candidates = _llm_candidates(df_movies, df_tv, patterns)
     if ask_yes_no(f"{len(candidates)} name(s) look hard to parse. Clean ALL "
@@ -1256,10 +1359,26 @@ def run_rename(movies_path, tv_path, excel_path: Path, dry_run: bool = False,
     interactive = _stdin_is_interactive() and not dry_run and not assume_yes
     scheme = _ask_scheme(config) if interactive else \
         NamingScheme.from_dict(config.get('scheme', {}))
-    llm_results = _ask_llm_results(df_movies, df_tv, patterns) if interactive else {}
+    if interactive:
+        llm_results = _ask_llm_results(df_movies, df_tv, patterns, tv_path)
+    elif catalog.catalog_stats() is not None:
+        # So that a dry run shows what the real run would do, and a scheduled
+        # one names things the way the menu does.
+        llm_results = _catalog_results(df_movies, df_tv, tv_path, patterns,
+                                       interactive=False)
+    else:
+        llm_results = {}
 
     plan = excel.plan_renames(df_movies, movies_path, df_tv, tv_path,
                               scheme, llm_results, patterns)
+    gone = [item for item in plan.skipped
+            if item[1].startswith(excel.SOURCE_MISSING)]
+    if gone:
+        plan.skipped = [item for item in plan.skipped
+                        if not item[1].startswith(excel.SOURCE_MISSING)]
+        print(f"\n[i] Ignored {len(gone)} spreadsheet name(s) that are no "
+              f"longer on disk, usually from before an earlier rename. "
+              f"Example:\n    {gone[0][0].src}")
     rename_roots = [Path(p) for p in (movies_path, tv_path) if p]
     entries = confirm_and_execute(plan, _journal_path(), dry_run, "renames",
                                   roots=rename_roots, session=session,
@@ -1469,16 +1588,18 @@ def write_inventory(root: Path, out: Path, dry_run: bool = False) -> bool:
     try:
         if suffix == '.csv':
             import csv
-            with open(out, 'w', newline='', encoding='utf-8-sig') as fh:
+            with open(out, 'w', newline='', encoding='utf-8-sig',
+                      errors='surrogateescape') as fh:
                 writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
                 writer.writeheader()
                 writer.writerows(rows)
         elif suffix == '.txt':
-            out.write_text("\n".join(_inventory_tree(root)), encoding="utf-8")
+            out.write_text("\n".join(_inventory_tree(root)), encoding="utf-8",
+                           errors="surrogateescape")
         else:
             import pandas as pd
             with pd.ExcelWriter(out, engine='openpyxl') as writer:
-                pd.DataFrame(rows).to_excel(writer, sheet_name='Inventory',
+                excel.saveable(pd.DataFrame(rows)).to_excel(writer, sheet_name='Inventory',
                                             index=False)
                 excel._autosize_columns(writer)
     except PermissionError:
@@ -1654,6 +1775,68 @@ def confirm_word_list() -> list[str]:
     return patterns
 
 
+# --- Offline catalog ---------------------------------------------------------
+
+def run_update_catalog() -> bool:
+    """Download IMDb datasets and build the local offline catalog DB."""
+    print(f"\nBuilding offline catalog at {catalog.catalog_path()}...")
+    try:
+        stats = catalog.build_catalog(
+            progress_cb=lambda msg: print(f"   {msg}")
+        )
+        print(f"   [OK] Offline catalog built: {stats['movie_count']:,} movies, "
+              f"{stats['tv_count']:,} TV series ({stats['size_mb']} MB).")
+        return True
+    except Exception as exc:
+        print(f"   [!] Could not build offline catalog: {exc}")
+        return False
+
+
+def run_catalog_menu() -> None:
+    """Interactive menu for managing and testing the offline title catalog."""
+    while True:
+        stats = catalog.catalog_stats()
+        print("\n" + "-" * 60)
+        print("OFFLINE TITLE CATALOG")
+        print("-" * 60)
+        print(f"File: {catalog.catalog_path()}")
+        if stats:
+            built_str = (_fmt_ts(stats["built_at"])
+                         if stats.get("built_at") else "unknown")
+            print(f"Status: installed — {stats['movie_count']:,} movies, "
+                  f"{stats['tv_count']:,} TV series ({stats['size_mb']} MB, "
+                  f"built {built_str})")
+        else:
+            print("Status: not downloaded yet, or made by an older version")
+        print("\n  [u] Download / update catalog from IMDb")
+        print("  [t] Test a filename against the catalog")
+        print("  [q] Back to the menu")
+
+        action = prompt_input("\nSelect: ").lower()
+        if action in ('q', ''):
+            return
+        if action == 'u':
+            run_update_catalog()
+        elif action == 't':
+            sample = prompt_input("Filename or title to test: ")
+            if not sample:
+                continue
+            patterns = load_custom_patterns()
+            parsed = parse_name(sample, custom_patterns=patterns)
+            hint = "episode" if parsed.kind == "episode" else "movie"
+            match = (catalog.lookup_title(parsed.title, parsed.year, kind_hint=hint)
+                     or catalog.suggest_title(parsed.title, parsed.year,
+                                              kind_hint=hint))
+            print(f"   parsed title : {parsed.title} "
+                  f"(year: {parsed.year or '-'}, source: {parsed.source})")
+            if match:
+                print(f"   catalog hit  : {match.title} "
+                      f"({match.year or '-'}, {match.kind}, "
+                      f"{match.votes:,} votes, {match.match_type})")
+            else:
+                print("   catalog hit  : (no match)")
+
+
 # --- Menu / entry point ------------------------------------------------------
 
 def _ask_paths(tv_only: bool = False):
@@ -1757,14 +1940,17 @@ def run_wizard() -> None:
   [7] Inventory every file    (every file, media or not -> xlsx/csv/txt)
   [8] Custom word list        (add / remove words stripped from names)
   [9] Undo last run
+  [C] Offline title catalog   (download / update IMDb backup list)
   [U] Update Media Organizer  (git pull + dependencies)
   [0] Exit
 
 Tip: type 'back' or 'b' at any prompt to return here.""")
-            choice = prompt_input("\nSelect an option (0-9, U): ")
+            choice = prompt_input("\nSelect an option (0-9, C, U): ")
 
             if choice == '0':
                 break
+            elif choice.lower() == 'c':
+                run_catalog_menu()
             elif choice.lower() == 'u':
                 if run_update():
                     print("\nExiting so the new version is loaded on the "
@@ -1893,6 +2079,10 @@ Tip: type 'back' or 'b' at any prompt to return here.""")
 
 def main() -> None:
     for stream in (sys.stdout, sys.stderr):
+        # A file name that is not valid text must not stop the run half way.
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(errors='backslashreplace')
+    for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             try:
                 stream.reconfigure(encoding='utf-8', errors='replace')
@@ -1934,6 +2124,8 @@ def main() -> None:
                         help="Undo even if a file was modified since, or out of order")
     parser.add_argument('--update', action='store_true',
                         help="Update to the latest version (git pull + dependencies)")
+    parser.add_argument('--update-catalog', action='store_true',
+                        help="Download or refresh the offline IMDb title catalog")
     parser.add_argument('--check-update', action='store_true',
                         help="Report how many commits behind this copy is, "
                              "without changing anything")
@@ -1951,6 +2143,8 @@ def main() -> None:
         return
     if args.update:
         sys.exit(update.run_update(assume_yes=args.yes, dry_run=args.dry_run))
+    if args.update_catalog:
+        sys.exit(0 if run_update_catalog() else 1)
 
     if args.list_runs:
         run_list_runs()
@@ -2033,9 +2227,12 @@ def main() -> None:
                 _warn_stale_spreadsheet(xlsx)
         else:
             # run_rename already logged (log=not gate), so just say how to undo.
-            print("\nUndo this entire action:")
-            for cmd in _undo_commands(_journal_path(), session, None):
-                print(f"    {cmd}")
+            # A run that changed nothing must not offer it: with no run of its
+            # own to name, the command would reverse an earlier one.
+            if _session_ops(_journal_path(), session):
+                print("\nUndo this entire action:")
+                for cmd in _undo_commands(_journal_path(), session, None):
+                    print(f"    {cmd}")
 
 
 if __name__ == "__main__":

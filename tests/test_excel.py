@@ -2,6 +2,7 @@ from pathlib import Path
 
 import openpyxl
 import pandas as pd
+import pytest
 
 from mediaorg import excel, scan
 from mediaorg.excel import append_changes, plan_renames, read_library, write_library
@@ -801,3 +802,45 @@ def test_companion_ops_multi_ep_mismatch_and_preserve_fixed_on_append(tmp_path, 
     excel.write_library(xlsx, rows, [], str(movies), None, append=True)
     df_after, _, _ = excel.read_library(xlsx)
     assert df_after.loc[0, 'Title Fixed'] == 'Hand Edited Dune'
+
+
+def test_season_folders_do_not_inherit_the_shows_first_year(tmp_path, touch):
+    """Every season of "Breaking Bad (2008)" used to be labelled (2008)."""
+    from mediaorg.execute import execute
+    from mediaorg.scan import scan_tv
+
+    show = tmp_path / "Breaking Bad (2008)"
+    touch(show / "Season 1" / "Breaking.Bad.S01E01.mkv")
+    touch(show / "Season 2" / "Breaking.Bad.S02E01.2009.mkv")   # its own year
+    touch(show / "Season 3" / "Breaking.Bad.2008.S03E01.mkv")   # the show's
+    touch(show / "Season 5 (2008)" / "Breaking.Bad.S05E01.mkv")  # named by us
+
+    def plan():
+        return plan_renames(None, None, pd.DataFrame(scan_tv(tmp_path)),
+                            tmp_path, NamingScheme())
+
+    assert not execute(plan(), tmp_path / "j.jsonl").failed
+    assert sorted(p.name for p in show.iterdir()) == [
+        "Season 1 (2008)", "Season 2 (2009)", "Season 3", "Season 5"]
+    assert plan().ops == []     # and it stays that way
+
+
+@pytest.mark.parametrize("folder,name,expected", [
+    ("The Office (US)", "S08E16 The Office Ts.ts", "The Office (US) S08E16.ts"),
+    ("Snowfall", "S01E02 - Snowfall.mkv", "Snowfall S01E02.mkv"),
+    ("Mork & Mindy", "S04E11 - Mork and Mindy.avi", "Mork & Mindy S04E11.avi"),
+    ("Sh\u014dgun (2024)", "S01E06 - Shogun.mp4", "Sh\u014dgun S01E06.mp4"),
+    ("Avatar The Last Airbender", "S01E01 Avatar The Last Air Bender.mkv",
+     "Avatar The Last Airbender S01E01.mkv"),
+    ("Archer", "S07E02- The Handoff.mkv", "Archer S07E02 - The Handoff.mkv"),
+    # The show and then a title of its own is still a title.
+    ("Snowfall", "S01E03 - Snowfall Begins.mkv", "Snowfall S01E03 - Snowfall Begins.mkv"),
+])
+def test_show_name_after_the_code_is_not_an_episode_title(tmp_path, folder, name, expected):
+    from mediaorg import scan
+    season = tmp_path / folder / "Season 1"
+    season.mkdir(parents=True)
+    (season / name).write_bytes(b"x")
+    plan = plan_renames(None, None, pd.DataFrame(scan.scan_tv(tmp_path)), tmp_path,
+                        NamingScheme())
+    assert expected in [op.dst.name for op in plan.ops]

@@ -379,7 +379,12 @@ class _Writer:
 
     def log(self, entry: dict) -> None:
         entry.setdefault("ts", time.time())
-        self._h.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        line = json.dumps(entry, ensure_ascii=False)
+        try:
+            line.encode("utf-8")
+        except UnicodeEncodeError:      # a file name with stray bytes
+            line = json.dumps(entry)
+        self._h.write(line + "\n")
         self._h.flush()
         os.fsync(self._h.fileno())
 
