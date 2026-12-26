@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from .catalog import loose_key, normalize_title
 from .parse import (COMPANION_EXTS, VIDEO_EXTS, ParsedName, companion_tail,
                     is_junk_name, is_media_file, parse_name, repair_text)
 from .plan import (_MOVIE_SUPPORT_DIRS, _SUPPORT_VIDEO_NAME, EPISODE_PATTERN,
@@ -470,6 +471,13 @@ class _SidecarOp(Op):
     video: Path | None = None
 
 
+def _show_key(title: str) -> str:
+    """A show's name without what people write differently: "The Office (US)",
+    "the office", "Mork and Mindy"."""
+    title = re.sub(r'(?:\s*\((?:[A-Za-z]{2,3}|\d{4})\))+\s*$', '', title)
+    return loose_key(normalize_title(title))
+
+
 def _add_video_rename(ops: list[Op], video: Path, new_name: str,
                       claimed: set[Path] | None) -> None:
     for op in _companion_ops(video, video.name, new_name, claimed=claimed):
@@ -692,6 +700,7 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
 
             p_show = parse_name(Path(tv_path).name if show_is_root else show_name,
                                 kind_hint="show", custom_patterns=custom_patterns)
+            folder_title = p_show.title     # before the catalog respells it
             fix = _fix_for(llm_results, "tv", show_folder)
             if fix:
                 p_show = _parsed_from_llm(fix, p_show)
@@ -707,6 +716,8 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
             if s1_year:
                 p_show.year = _safe_int_year(s1_year)
 
+            show_keys = {_show_key(p_show.title), _show_key(folder_title),
+                         _show_key(Path(tv_path).name)}
             season_ops: list[Op] = []
             show_eps = show_eps.copy()
             show_eps['_season_key'] = show_eps['Season'].map(_season_group_key)
@@ -732,7 +743,9 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
                             and not pe.episode_title):
                         # "S01E03 Truffle.mkv" leaves the show to its folder,
                         # so what guessit calls the title is the episode's.
-                        pe.episode_title, pe.title = pe.title, ''
+                        # Unless it is the show after all: "S01E02 - Snowfall".
+                        if _show_key(pe.title) not in show_keys:
+                            pe.episode_title, pe.title = pe.title, ''
                     fix = _fix_for(llm_results, "tv", show_folder, base)
                     if fix:
                         pe = _parsed_from_llm(fix, pe)
