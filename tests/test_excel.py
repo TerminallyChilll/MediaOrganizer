@@ -801,3 +801,24 @@ def test_companion_ops_multi_ep_mismatch_and_preserve_fixed_on_append(tmp_path, 
     excel.write_library(xlsx, rows, [], str(movies), None, append=True)
     df_after, _, _ = excel.read_library(xlsx)
     assert df_after.loc[0, 'Title Fixed'] == 'Hand Edited Dune'
+
+
+def test_season_folders_do_not_inherit_the_shows_first_year(tmp_path, touch):
+    """Every season of "Breaking Bad (2008)" used to be labelled (2008)."""
+    from mediaorg.execute import execute
+    from mediaorg.scan import scan_tv
+
+    show = tmp_path / "Breaking Bad (2008)"
+    touch(show / "Season 1" / "Breaking.Bad.S01E01.mkv")
+    touch(show / "Season 2" / "Breaking.Bad.S02E01.2009.mkv")   # its own year
+    touch(show / "Season 3" / "Breaking.Bad.2008.S03E01.mkv")   # the show's
+    touch(show / "Season 5 (2008)" / "Breaking.Bad.S05E01.mkv")  # named by us
+
+    def plan():
+        return plan_renames(None, None, pd.DataFrame(scan_tv(tmp_path)),
+                            tmp_path, NamingScheme())
+
+    assert not execute(plan(), tmp_path / "j.jsonl").failed
+    assert sorted(p.name for p in show.iterdir()) == [
+        "Season 1 (2008)", "Season 2 (2009)", "Season 3", "Season 5"]
+    assert plan().ops == []     # and it stays that way

@@ -56,6 +56,29 @@ def _existing_season_dir(show_path: Path, season_num: int) -> str | None:
     return None
 
 
+def _season_folder_year(season_num: int, season_year: str, show_year: int | None,
+                        existing: str | None, scheme: NamingScheme) -> str:
+    """The year to put on a season folder, or '' for none.
+
+    The scan fills in the show's own year when a season's files have none, and
+    files often carry it too ("Breaking Bad (2008) S05E01"). That year is only
+    right for season 1: "Season 5 (2008)" is simply wrong.
+    """
+    show = str(show_year or '')
+    if season_num == 1:
+        if not season_year and scheme.tv_parent_include_year:
+            # The show folder is about to gain this year and the next scan
+            # will read it back, so use it now rather than on a second run.
+            return show
+        return season_year
+    if season_year and season_year != show:
+        return season_year
+    # Renamed files no longer carry a season's real year, so once the folder
+    # has one, it is the only record of it.
+    m = re.search(r'\((\d{4})\)\s*$', existing or '')
+    return m.group(1) if m and m.group(1) != show else ''
+
+
 def _clean(val) -> str:
     if val is None or (isinstance(val, float) and pd.isna(val)) or pd.isna(val):
         return ''
@@ -558,13 +581,6 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
                     continue
                 season_num = int(season_num)
                 season_year = _first_non_empty(season_eps, 'Season Year')
-                if not season_year and p_show.year and scheme.tv_parent_include_year:
-                    # The show folder is about to gain this year, and the next
-                    # scan will read it back for every season without one of
-                    # its own. Use it now, or each season folder gets renamed
-                    # again on the second run.
-                    season_year = str(p_show.year)
-
                 for _, episode in season_eps.iterrows():
                     rel = _clean(episode.get('Episode File'))
                     if not rel:
@@ -616,7 +632,11 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
 
                 if not show_is_season:
                     old_season = _existing_season_dir(show_path, season_num)
-                    new_season = build_season_folder_name(season_num, season_year, scheme)
+                    new_season = build_season_folder_name(
+                        season_num,
+                        _season_folder_year(season_num, season_year, p_show.year,
+                                            old_season, scheme),
+                        scheme)
                     if old_season and _differs(new_season, old_season):
                         season_ops.append(Op("move", show_path / old_season,
                                              show_path / new_season))
