@@ -1976,3 +1976,26 @@ def test_only_a_seasons_own_year_goes_on_its_folder(tmp_path):
                      ("Real", 1): 2010, ("Real", 2): 2011}
     assert all(not k.startswith("_") for r in scan.scan_tv(tmp_path) for k in r)
     assert all(not k.startswith("_") for r in scan.scan_recursive_tv(tmp_path) for k in r)
+
+
+def test_names_that_say_something_else_than_they_seem(tmp_path, monkeypatch):
+    tv, movies = tmp_path / "tv", tmp_path / "movies"
+    _make_files(
+        tv, "The Traitors (IN)/Season 2/The.Traitors.S02E11.Reunion.mkv",
+        "The Traitors/Season 2/The.Traitors.S02E11.Another.One.mkv",
+        "Night Agent/Season 2/Night.Agent.S02E10.720p.NF-[y2flix.cc].mp4",
+        "1923/Season 1 (1923)/S01E03 Truffle (1923) [720p].mkv",
+        "1923/Season 2 (1923)/S02E01 Wrap (1923) [720p].mkv")
+    _make_files(
+        movies, "Mr Magoo (1997)/Mr. Magoo (1997).mkv",
+        "Mr Magoo (1997)/Mr. Magoo (1997)/poster.jpg",
+        "Mr Magoo (1997)/Mr. Magoo Extra Scenes.mkv")
+    for sheet in ("1.xlsx", "2.xlsx"):
+        _full_tv(tv, tmp_path / sheet, monkeypatch, "--movies", str(movies))
+        assert set(_files(tv)) == {
+            "The Traitors (IN)/Season 2/The Traitors (IN) S02E11 - Reunion.mkv",
+            "The Traitors/Season 2/The Traitors S02E11 - Another One.mkv",
+            "Night Agent/Season 2/Night Agent S02E10 [720p].mp4",
+            "1923/Season 1/1923 S01E03 - Truffle [720p].mkv",
+            "1923/Season 2/1923 S02E01 - Wrap [720p].mkv"}
+        assert "Mr Magoo (1997)/Mr. Magoo (1997).mkv" in _files(movies)

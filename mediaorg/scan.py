@@ -78,8 +78,11 @@ def _settle_season_years(rows: list[dict], show_years: dict[str, int | None]) ->
     for row in rows:
         seasons.setdefault((row['Show Folder'], row['Season']), []).append(row)
     for (show, season), group in seasons.items():
+        # The show "1923" is not from 1923, though its files may say so.
+        own_name = str(group[0].get('Title', ''))
         key = '_name_year' if season == 1 else '_year'
-        found = [r.get(key) for r in group if r.get(key)]
+        found = [r.get(key) for r in group
+                 if r.get(key) and str(r[key]) != own_name]
         agreed = len(set(found)) == 1 and 2 * len(found) >= len(group)
         year = found[0] if agreed else show_years.get(show)
         for row in group:

@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from babelfish import Country
 from guessit import guessit
 
 VIDEO_EXTS = {'.mp4', '.mkv', '.avi', '.ts', '.m4v', '.wmv', '.mov', '.flv',
@@ -291,7 +292,12 @@ def _edition(g, cleaned: str) -> str | None:
         if all(w.lower() in _EDITION_WORDS for w in tag.split()):
             return tag
     found = g.get('edition')
-    if found:
+    # The end of a site's address, "[y2flix.cc]", is not "Criterion Collection".
+    sites = [re.fullmatch(r'[\W_]*cc[\W_]*', cleaned[a:b], re.IGNORECASE)
+             and re.match(r'[^\s\])]*[\])]', cleaned[a:])
+             or re.fullmatch(r'[\W_]*cc[\W_]*', cleaned[a:b])
+             for a, b in _span(g, 'edition')]
+    if found and not (sites and all(sites)):
         return str(found[0] if isinstance(found, list) else found)
     years = _span(g, 'year')
     if years and _FINAL_CUT.search(cleaned, years[-1][1]):
@@ -338,6 +344,26 @@ def _own_form(g, cleaned: str, kind_hint: str | None):
                 or ('.' in title and ' ' not in title)):
             return None
     return m
+
+
+# Codes of countries that a release name uses to mean something else.
+_NOT_COUNTRIES = frozenset({'TV', 'CC', 'SD'})
+
+
+def _dropped_country(g, cleaned: str) -> str | None:
+    """The country in "The Traitors (IN)", where guessit does not know it.
+
+    It reads only a handful, and without the tag two different shows get the
+    same name.
+    """
+    title = _span(g, 'title')
+    tag = title and re.match(r'[\s._]*\(([A-Z]{2})\)', cleaned[title[0][1]:])
+    if not tag or tag[1] in _NOT_COUNTRIES:
+        return None
+    try:
+        return Country(tag[1]).alpha2
+    except ValueError:
+        return None
 
 
 def _limited_in_title(g, cleaned: str) -> str:
@@ -449,9 +475,12 @@ def parse_name(name: str, kind_hint: str | None = None,
     part_in_title = False
     if title:
         title, part_in_title = _full_title(g, cleaned, str(title))
+    is_tv = is_show_folder or kind_hint == "episode"
     if (title and year is not None and str(title) == str(year)
-            and cleaned.count(str(year)) == 1):
-        year = None     # one number cannot be both: the show "1923"
+            and (is_tv or cleaned.count(str(year)) == 1)):
+        # One number cannot be both. For the show "1923" even "1923 (1923)" is
+        # an earlier run's mistake, though a film can be "1984 (1984)".
+        year = None
     limited = _limited_in_title(g, cleaned) if title else ''
     if limited:
         title = f"{title}{limited}"
@@ -467,6 +496,11 @@ def parse_name(name: str, kind_hint: str | None = None,
             code = 'UK' if code == 'GB' else code
             if code and not str(title).endswith(f" ({code})"):
                 title = f"{title} ({code})"
+
+    elif title and is_tv:
+        code = _dropped_country(g, cleaned)
+        if code and not str(title).endswith(f"({code})"):
+            title = f"{title} ({code})"
 
     if not title:
         stem = _strip_video_ext(cleaned).strip()

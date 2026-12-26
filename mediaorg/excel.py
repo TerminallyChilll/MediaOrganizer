@@ -62,7 +62,8 @@ def _existing_season_dir(show_path: Path, season_num: int) -> str | None:
 
 
 def _season_folder_year(season_num: int, season_year: str, show_year: int | None,
-                        existing: str | None, scheme: NamingScheme) -> str:
+                        existing: str | None, scheme: NamingScheme,
+                        show_title: str = '') -> str:
     """The year to put on a season folder, or '' for none.
 
     The scan fills in the show's own year when a season's files have none, and
@@ -81,7 +82,7 @@ def _season_folder_year(season_num: int, season_year: str, show_year: int | None
     # Renamed files no longer carry a season's real year, so once the folder
     # has one, it is the only record of it.
     m = re.search(r'\((\d{4})\)\s*$', existing or '')
-    return m.group(1) if m and m.group(1) != show else ''
+    return m.group(1) if m and m.group(1) not in (show, show_title) else ''
 
 
 def _clean(val) -> str:
@@ -727,6 +728,11 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
 
                     pe = parse_name(base, kind_hint="episode",
                                     custom_patterns=custom_patterns)
+                    if (EPISODE_PATTERN.match(base) and pe.source == "guessit"
+                            and not pe.episode_title):
+                        # "S01E03 Truffle.mkv" leaves the show to its folder,
+                        # so what guessit calls the title is the episode's.
+                        pe.episode_title, pe.title = pe.title, ''
                     fix = _fix_for(llm_results, "tv", show_folder, base)
                     if fix:
                         pe = _parsed_from_llm(fix, pe)
@@ -774,7 +780,7 @@ def plan_renames(df_movies, movies_path, df_tv, tv_path, scheme: NamingScheme,
                     new_season = build_season_folder_name(
                         season_num,
                         _season_folder_year(season_num, season_year, p_show.year,
-                                            old_season, scheme),
+                                            old_season, scheme, p_show.title),
                         scheme)
                     if old_season and _differs(new_season, old_season):
                         season_ops.append(Op("move", show_path / old_season,

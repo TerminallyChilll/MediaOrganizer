@@ -429,7 +429,9 @@ def lookup_title(title: str, year: int | None = None,
             if base is None:
                 return None
             return CatalogMatch(f"{base.title} ({country.group(1)})",
-                                year if year is not None else base.year,
+                                # The year of whichever country's version is
+                                # listed says nothing about this one.
+                                year,
                                 base.kind, base.votes, base.match_type)
         return (_find_without_junk_tail(conn, title, year, kind)
                 or _find_after_dash(conn, title, year, kind))

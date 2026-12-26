@@ -12,6 +12,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .catalog import normalize_title
 from .parse import (COMPANION_EXTS, VIDEO_EXTS, ParsedName, is_junk_dir,
                     is_junk_name, is_media_file, parse_name, repair_text)
 
@@ -919,15 +920,15 @@ def _is_movie_wrapper_dir(directory: Path, child_dirs: list[Path],
     # its artwork in a second folder of the same name inside the first.
     # The catalog would read "Madagascar Trilogy" as the first of the three.
     own = parse_name(directory.name, kind_hint="movie", use_catalog=False)
-    if own.year and any(p.year == own.year and norm(p.title).casefold()
-                        == norm(own.title).casefold() for p in parsed):
+    if own.year and any(p.year == own.year and normalize_title(p.title)
+                        == normalize_title(own.title) for p in parsed):
         return False
-    titles = {norm(p.title).casefold() for p in parsed}
+    titles = {normalize_title(p.title) for p in parsed}
     titles.discard('')
     years = {p.year for p in parsed if p.year}
-    dated_titles = {norm(p.title).casefold() for p in parsed if p.year}
+    dated_titles = {normalize_title(p.title) for p in parsed if p.year}
     dated_titles.discard('')
-    dir_title = norm(parse_name(directory.name, kind_hint="movie").title).casefold()
+    dir_title = normalize_title(parse_name(directory.name, kind_hint="movie").title)
     if dir_title and dir_title in titles and len(years) <= 1 and len(dated_titles) <= 1:
         return False
     if len(titles) >= 2:
